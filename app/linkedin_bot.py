@@ -134,14 +134,20 @@ class LinkedInEasyApplyBot:
         if challenge:
             raise SecurityChallengeDetected(challenge)
 
-        # Wait briefly for profile main heading
+        # Wait briefly for profile main heading and scroll down so lazy LinkedIn sections load
         try:
             await page.wait_for_selector("main h1, h1", timeout=8000)
         except Exception:
             pass
+        for scroll_y in (600, 1400, 2200, 3200, 4200):
+            try:
+                await page.evaluate(f"window.scrollTo(0, {scroll_y})")
+                await page.wait_for_timeout(350)
+            except Exception:
+                break
 
         profile_url = page.url.split("?")[0].rstrip("/") + "/"
-        name = await self._first_text(page, ["main h1", "h1"], default="")
+        name = await self._first_text(page, ["main h1", "h1.text-heading-xlarge", "h1"], default="")
         headline = await self._first_text(
             page,
             [
@@ -165,12 +171,23 @@ class LinkedInEasyApplyBot:
         edu_text = await self._extract_section_text(page, "education")
         skills_text = await self._extract_section_text(page, "skills")
 
+        if not exp_text and "/in/" in profile_url:
+            try:
+                await self._safe_goto(page, f"{profile_url}details/experience/")
+                await page.wait_for_selector("main li", timeout=5000)
+                exp_text = await self._first_text(page, ["main section ul", "main"], default="")
+            except Exception:
+                pass
+
         # Try detailed skills page on LinkedIn for full skill list
         skill_items: list[str] = []
         if "/in/" in profile_url:
             try:
                 await self._safe_goto(page, f"{profile_url}details/skills/")
-                await page.wait_for_timeout(1200)
+                try:
+                    await page.wait_for_selector("main li", timeout=5000)
+                except Exception:
+                    await page.wait_for_timeout(1200)
                 if not await self.detect_security_challenge(page):
                     raw_skills = await page.locator(
                         "main li span[aria-hidden='true'], [data-testid='skill-item']"
@@ -232,8 +249,15 @@ class LinkedInEasyApplyBot:
             parsed.phone = existing.phone
         if existing.location:
             parsed.location = existing.location
-        if skill_items and not parsed.skills:
-            parsed.skills = skill_items
+        if existing.portfolio_url and not parsed.portfolio_url:
+            parsed.portfolio_url = existing.portfolio_url
+        if not (about_text or exp_text or skill_items) and len(existing.resume_text) > len(compiled_resume):
+            parsed.resume_text = existing.resume_text
+        if skill_items:
+            merged = list(dict.fromkeys([*skill_items, *parsed.skills, *existing.skills]))
+            parsed.skills = merged[:40]
+        elif existing.skills and not parsed.skills:
+            parsed.skills = existing.skills
         return parsed
 
     @staticmethod
@@ -365,102 +389,109 @@ class LinkedInEasyApplyBot:
         page = await self.ensure_browser()
         summary = {"applied": 0, "dry_run": 0, "skipped": 0, "failed": 0}
         processed_count = 0
-        page_offset = 0
 
-        while processed_count < config.max_applications:
-            if not await wait_if_paused():
-                raise BotPausedOrStopped()
+        queries = [q.strip() for q in config.keywords.split(",") if q.strip()] or [config.keywords]
 
-            search_url = build_search_url(config, self.base_url, start=page_offset)
-            await emit("log", {"level": "info", "message": f"Navigating to job search (offset {page_offset})"})
-            await self._safe_goto(page, search_url)
-            await self._wait_for_search_results(page)
-
-            challenge = await self.detect_security_challenge(page)
-            if challenge:
-                raise SecurityChallengeDetected(challenge)
-
-            cards = await self._collect_job_cards(page)
-            if not cards:
-                await emit(
-                    "log",
-                    {
-                        "level": "warning",
-                        "message": "No Easy Apply job cards found on this page. Stopping search.",
-                    },
-                )
+        for query in queries:
+            if processed_count >= config.max_applications:
                 break
+            query_cfg = config.model_copy(update={"keywords": query})
+            page_offset = 0
 
-            if config.prioritize_remote:
-                cards.sort(
-                    key=lambda c: WORKPLACE_PRIORITY_RANK.get(c.get("workplace_type", ""), 2)
-                )
-
-            for card in cards:
-                if processed_count >= config.max_applications:
-                    break
+            while processed_count < config.max_applications:
                 if not await wait_if_paused():
                     raise BotPausedOrStopped()
 
-                job_id = card["job_id"]
-                if self.db.has_processed_job(job_id):
-                    continue
+                search_url = build_search_url(query_cfg, self.base_url, start=page_offset)
+                await emit("log", {"level": "info", "message": f"Searching '{query}' (offset {page_offset})"})
+                await self._safe_goto(page, search_url)
+                await self._wait_for_search_results(page)
 
-                await emit(
-                    "log",
-                    {
-                        "level": "info",
-                        "message": f"Inspecting: {card['title']} at {card['company']}",
-                    },
-                )
+                challenge = await self.detect_security_challenge(page)
+                if challenge:
+                    raise SecurityChallengeDetected(challenge)
 
-                try:
-                    record = await self._process_single_job(
-                        page, card, profile, config, emit, wait_if_paused
+                cards = await self._collect_job_cards(page)
+                if not cards:
+                    await emit(
+                        "log",
+                        {
+                            "level": "warning",
+                            "message": f"No Easy Apply job cards found for '{query}' at offset {page_offset}.",
+                        },
                     )
-                    self.db.record_job(record)
-                    await emit("job_update", record.model_dump())
+                    break
 
-                    if record.status == JobStatus.APPLIED:
-                        summary["applied"] += 1
-                        processed_count += 1
-                    elif record.status == JobStatus.DRY_RUN:
-                        summary["dry_run"] += 1
-                        processed_count += 1
-                    elif record.status == JobStatus.SKIPPED:
-                        summary["skipped"] += 1
-                    else:
+                if config.prioritize_remote:
+                    cards.sort(
+                        key=lambda c: WORKPLACE_PRIORITY_RANK.get(c.get("workplace_type", ""), 2)
+                    )
+
+                for card in cards:
+                    if processed_count >= config.max_applications:
+                        break
+                    if not await wait_if_paused():
+                        raise BotPausedOrStopped()
+
+                    job_id = card["job_id"]
+                    if self.db.has_processed_job(job_id):
+                        continue
+
+                    await emit(
+                        "log",
+                        {
+                            "level": "info",
+                            "message": f"Inspecting: {card['title']} at {card['company']}",
+                        },
+                    )
+
+                    try:
+                        record = await self._process_single_job(
+                            page, card, profile, query_cfg, emit, wait_if_paused
+                        )
+                        self.db.record_job(record)
+                        await emit("job_update", record.model_dump())
+
+                        if record.status == JobStatus.APPLIED:
+                            summary["applied"] += 1
+                            processed_count += 1
+                        elif record.status == JobStatus.DRY_RUN:
+                            summary["dry_run"] += 1
+                            processed_count += 1
+                        elif record.status == JobStatus.SKIPPED:
+                            summary["skipped"] += 1
+                        else:
+                            summary["failed"] += 1
+                    except (SecurityChallengeDetected, BotPausedOrStopped):
+                        raise
+                    except Exception as exc:
+                        failed = JobApplicationRecord(
+                            linkedin_job_id=job_id,
+                            title=card["title"],
+                            company=card["company"],
+                            location=card["location"],
+                            job_url=card["job_url"],
+                            status=JobStatus.FAILED,
+                            error_message=str(exc),
+                        )
+                        self.db.record_job(failed)
+                        await emit("job_update", failed.model_dump())
                         summary["failed"] += 1
-                except (SecurityChallengeDetected, BotPausedOrStopped):
-                    raise
-                except Exception as exc:
-                    failed = JobApplicationRecord(
-                        linkedin_job_id=job_id,
-                        title=card["title"],
-                        company=card["company"],
-                        location=card["location"],
-                        job_url=card["job_url"],
-                        status=JobStatus.FAILED,
-                        error_message=str(exc),
+
+                    delay = random.uniform(
+                        max(0.5, config.min_delay_seconds),
+                        max(config.min_delay_seconds, config.max_delay_seconds),
                     )
-                    self.db.record_job(failed)
-                    await emit("job_update", failed.model_dump())
-                    summary["failed"] += 1
+                    await emit(
+                        "log",
+                        {"level": "info", "message": f"Waiting {delay:.1f}s before next job..."},
+                    )
+                    await asyncio.sleep(delay)
 
-                delay = random.uniform(
-                    max(0.5, config.min_delay_seconds),
-                    max(config.min_delay_seconds, config.max_delay_seconds),
-                )
-                await emit(
-                    "log",
-                    {"level": "info", "message": f"Waiting {delay:.1f}s before next job..."},
-                )
-                await asyncio.sleep(delay)
-
-            page_offset += 25
-            if len(cards) < 25 and self.base_url != "https://www.linkedin.com":
-                # Mock server single-page fixture
-                break
+                page_offset += 25
+                if len(cards) < 25 and self.base_url != "https://www.linkedin.com":
+                    # Mock server single-page fixture
+                    break
 
         return summary
 
@@ -738,14 +769,7 @@ class LinkedInEasyApplyBot:
             if challenge:
                 raise SecurityChallengeDetected(challenge)
 
-            # Optional resume file upload if modal has a file input
-            if profile.resume_path and Path(profile.resume_path).exists():
-                file_inputs = modal.locator("input[type='file']")
-                if await file_inputs.count() > 0:
-                    try:
-                        await file_inputs.first.set_input_files(profile.resume_path)
-                    except Exception:
-                        pass
+            await self._ensure_modal_resume(page, modal, profile)
 
             questions = await self._extract_modal_questions(modal)
             if questions:
@@ -793,15 +817,13 @@ class LinkedInEasyApplyBot:
                 )
                 return JobStatus.APPLIED, all_answers, ""
 
-            next_btn = await self._find_first_visible(
-                modal,
-                [
-                    "button[aria-label*='Review your application']",
-                    "button:has-text('Review')",
-                    "button[aria-label*='Continue to next step']",
-                    "button:has-text('Next')",
-                ],
-            )
+            next_selectors = [
+                "button[aria-label*='Review your application']",
+                "button:has-text('Review')",
+                "button[aria-label*='Continue to next step']",
+                "button:has-text('Next')",
+            ]
+            next_btn = await self._find_first_visible(modal, next_selectors)
             if next_btn is None:
                 await self._dismiss_modal(page, modal)
                 return JobStatus.FAILED, all_answers, f"No Next/Review/Submit button found at step {step_idx + 1}."
@@ -809,11 +831,44 @@ class LinkedInEasyApplyBot:
             await next_btn.click()
             await page.wait_for_timeout(700)
 
-            err_text = await self._first_text(
-                modal,
-                [".artdeco-inline-feedback--error", "[data-test-form-element-error]"],
-                default="",
-            )
+            err_selectors = [".artdeco-inline-feedback--error", "[data-test-form-element-error]"]
+            err_text = await self._first_text(modal, err_selectors, default="", visible_only=True)
+            for _retry in range(2):
+                if not err_text:
+                    break
+                await emit(
+                    "log",
+                    {
+                        "level": "warning",
+                        "message": f"Auto-correcting validation hurdle on {job_title}: {err_text}",
+                    },
+                )
+                retry_questions = await self._extract_modal_questions(modal)
+                if retry_questions:
+                    fixed = self.ai.answer_screening_questions(
+                        questions=retry_questions,
+                        job_title=job_title,
+                        company=company,
+                        job_description=description,
+                        profile=profile,
+                        error_hint=err_text,
+                    )
+                    await self._fill_modal_answers(modal, retry_questions, fixed)
+                    for q, a in zip(retry_questions, fixed):
+                        all_answers.append(
+                            {
+                                "question": f"{q.label} (retry)",
+                                "answer": a.answer,
+                                "reasoning": a.reasoning,
+                            }
+                        )
+                retry_next = await self._find_first_visible(modal, next_selectors)
+                if retry_next is None:
+                    break
+                await retry_next.click()
+                await page.wait_for_timeout(700)
+                err_text = await self._first_text(modal, err_selectors, default="", visible_only=True)
+
             if err_text:
                 await self._dismiss_modal(page, modal)
                 return JobStatus.FAILED, all_answers, f"Form validation error: {err_text}"
@@ -938,6 +993,22 @@ class LinkedInEasyApplyBot:
                     ).nth(idx)
                     if await el.is_visible():
                         await el.fill(str(val))
+                        is_combo = (
+                            (await el.get_attribute("role") or "").lower() == "combobox"
+                            or (await el.get_attribute("aria-autocomplete") or "").lower() == "list"
+                        )
+                        if is_combo:
+                            await modal.page.wait_for_timeout(600)
+                            opt = modal.locator(".basic-typeahead__selectable, [role='option']").first
+                            if await opt.count() > 0:
+                                try:
+                                    await opt.click()
+                                except Exception:
+                                    await el.press("ArrowDown")
+                                    await el.press("Enter")
+                            else:
+                                await el.press("ArrowDown")
+                                await el.press("Enter")
 
                 elif kind == "select":
                     idx = int(parts[-1])
@@ -971,6 +1042,35 @@ class LinkedInEasyApplyBot:
                             await cb.check()
             except Exception:
                 continue
+
+    async def _ensure_modal_resume(
+        self, page: Page, modal: Any, profile: CandidateProfile
+    ) -> None:
+        if not profile.resume_path or not Path(profile.resume_path).exists():
+            return
+        resume_name = Path(profile.resume_path).name
+
+        # If LinkedIn already lists our latest resume in the picker, select it
+        card = modal.locator(
+            f".jobs-document-upload-redesign-card__container:has-text('{resume_name}'), "
+            f"label:has-text('{resume_name}')"
+        ).first
+        if await card.count() > 0:
+            try:
+                await card.click()
+                await page.wait_for_timeout(400)
+                return
+            except Exception:
+                pass
+
+        # Otherwise upload via file input (works even when LinkedIn hides input[type='file'])
+        file_inputs = modal.locator("input[type='file']")
+        if await file_inputs.count() > 0:
+            try:
+                await file_inputs.first.set_input_files(profile.resume_path)
+                await page.wait_for_timeout(1200)
+            except Exception:
+                pass
 
     async def _resolve_field_label(self, modal: Any, el: Any, el_id: str) -> str:
         if el_id and not el_id.startswith(("input-", "select-", "cb-")):
@@ -1033,12 +1133,18 @@ class LinkedInEasyApplyBot:
         return None
 
     @staticmethod
-    async def _first_text(root: Any, selectors: list[str], default: str = "") -> str:
+    async def _first_text(
+        root: Any, selectors: list[str], default: str = "", visible_only: bool = False
+    ) -> str:
         for sel in selectors:
             loc = root.locator(sel)
-            if await loc.count() > 0:
+            count = await loc.count()
+            for i in range(count):
+                cand = loc.nth(i)
                 try:
-                    txt = (await loc.first.inner_text(timeout=1000)).strip()
+                    if visible_only and not await cand.is_visible():
+                        continue
+                    txt = (await cand.inner_text(timeout=1000)).strip()
                     if txt:
                         return re.sub(r"\s+", " ", txt)
                 except Exception:

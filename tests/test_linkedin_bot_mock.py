@@ -63,6 +63,12 @@ MOCK_JOBS_HTML = """<!DOCTYPE html>
       <label for="agree-cb">Confirm accuracy</label>
       <input id="agree-cb" type="checkbox" />
 
+      <div id="step2-error" class="artdeco-inline-feedback--error" style="display:none;"></div>
+      <button type="button" onclick="goStep3()">Next</button>
+    </div>
+
+    <div id="step-3" style="display:none;">
+      <input id="resume-upload" type="file" />
       <button type="button" onclick="submitApp()">Submit application</button>
     </div>
   </div>
@@ -77,6 +83,18 @@ MOCK_JOBS_HTML = """<!DOCTYPE html>
     function goStep2() {
       document.getElementById('step-1').style.display = 'none';
       document.getElementById('step-2').style.display = 'block';
+    }
+    function goStep3() {
+      const yrs = parseInt(document.getElementById('years-field').value || '0', 10);
+      const err = document.getElementById('step2-error');
+      if (yrs > 8) {
+        err.textContent = 'Enter a whole number between 0 and 8';
+        err.style.display = 'block';
+        return;
+      }
+      err.style.display = 'none';
+      document.getElementById('step-2').style.display = 'none';
+      document.getElementById('step-3').style.display = 'block';
     }
     function submitApp() {
       window.__submitted = true;
@@ -172,13 +190,17 @@ async def test_easy_apply_dry_run_live_and_captcha_pause(
         base_url=mock_linkedin_server,
     )
 
+    resume_pdf = tmp_path / "resume.pdf"
+    resume_pdf.write_bytes(b"%PDF-1.4 sample")
+
     profile = CandidateProfile(
         full_name="Sam Rivera",
         email="sam@example.com",
         phone="5550001111",
-        years_of_experience=5,
+        years_of_experience=10,
         work_authorized=True,
         requires_sponsorship=False,
+        resume_path=str(resume_pdf),
         skills=["Python", "FastAPI", "Playwright", "Docker"],
     )
 
@@ -211,8 +233,10 @@ async def test_easy_apply_dry_run_live_and_captcha_pause(
         assert jobs[0].status == JobStatus.DRY_RUN
         assert len(jobs[0].answers_json) >= 4
 
-        # 2. Live mode submits the application cleanly
-        live_cfg = dry_cfg.model_copy(update={"dry_run": False})
+        # 2. Live mode with multi-keyword query submits the application cleanly
+        live_cfg = dry_cfg.model_copy(
+            update={"keywords": "Senior Python Engineer, Backend Engineer", "dry_run": False}
+        )
         live_summary = await bot.run_auto_apply(profile, live_cfg, emit, wait_if_paused)
         assert live_summary["applied"] == 1
         assert db.list_jobs()[0].status == JobStatus.APPLIED

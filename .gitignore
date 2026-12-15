@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .env
 data/
+output/
 .pytest_cache/
 *.db
 *.log

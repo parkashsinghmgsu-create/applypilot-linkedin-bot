@@ -381,6 +381,7 @@ class AIService:
         company: str,
         job_description: str,
         profile: CandidateProfile,
+        error_hint: str = "",
     ) -> list[ScreeningAnswer]:
         if not questions:
             return []
@@ -389,7 +390,7 @@ class AIService:
         remaining: list[ScreeningQuestion] = []
 
         for q in questions:
-            direct = self._deterministic_answer(q, profile)
+            direct = self._deterministic_answer(q, profile) if not error_hint else None
             if direct is not None:
                 resolved[q.question_id] = direct
             else:
@@ -398,6 +399,11 @@ class AIService:
         if remaining and self._client:
             try:
                 q_payload = [q.model_dump() for q in remaining]
+                err_block = (
+                    f"\nPrevious validation error to fix: {error_hint}\n"
+                    if error_hint
+                    else ""
+                )
                 prompt = (
                     "You are filling out a LinkedIn Easy Apply form truthfully on behalf of a candidate.\n"
                     "Rules:\n"
@@ -407,7 +413,8 @@ class AIService:
                     "- For 'checkbox' fields, return 'true' or 'false'.\n"
                     "- Keep text answers concise, natural, and directly grounded in the candidate profile.\n\n"
                     f"Target Job: {job_title} at {company}\n"
-                    f"Job Description Excerpt: {job_description[:2500]}\n\n"
+                    f"Job Description Excerpt: {job_description[:2500]}\n"
+                    f"{err_block}\n"
                     f"Candidate Profile:\n{profile.model_dump_json(exclude={'resume_text'})}\n"
                     f"Resume Excerpt:\n{profile.resume_text[:4000]}\n\n"
                     f"Questions JSON:\n{json.dumps(q_payload, indent=2)}"
@@ -432,7 +439,9 @@ class AIService:
         # Fill any still-unanswered questions with safe heuristics
         for q in remaining:
             if q.question_id not in resolved:
-                resolved[q.question_id] = self._heuristic_answer(q, profile)
+                resolved[q.question_id] = self._heuristic_answer(
+                    q, profile, error_hint=error_hint
+                )
 
         return [resolved[q.question_id] for q in questions]
 
@@ -721,8 +730,11 @@ class AIService:
                 reasoning="Profile last name",
             )
         if ("city" in label or "location" in label) and profile.location:
+            clean_loc = re.sub(r"\([^)]*\)", "", profile.location).strip() or profile.location
+            if clean_loc.lower() == "remote":
+                clean_loc = "India"
             return ScreeningAnswer(
-                question_id=q.question_id, answer=profile.location, reasoning="Profile location"
+                question_id=q.question_id, answer=clean_loc, reasoning="Profile location"
             )
         if "linkedin" in label and profile.linkedin_url:
             return ScreeningAnswer(
@@ -752,7 +764,7 @@ class AIService:
 
     @staticmethod
     def _heuristic_answer(
-        q: ScreeningQuestion, profile: CandidateProfile
+        q: ScreeningQuestion, profile: CandidateProfile, error_hint: str = ""
     ) -> ScreeningAnswer:
         label = q.label.lower()
 
@@ -788,9 +800,16 @@ class AIService:
             )
 
         if q.field_type == "number" or "how many years" in label or "years of" in label:
+            val = max(1, profile.years_of_experience)
+            range_match = re.search(r"between\s+(\d+)\s+and\s+(\d+)", error_hint.lower())
+            if range_match:
+                lo, hi = int(range_match.group(1)), int(range_match.group(2))
+                val = max(lo, min(hi, val))
+            elif "0" in error_hint and "99" in error_hint:
+                val = min(99, val)
             return ScreeningAnswer(
                 question_id=q.question_id,
-                answer=str(max(1, profile.years_of_experience)),
+                answer=str(val),
                 reasoning="Years of experience fallback",
             )
 
