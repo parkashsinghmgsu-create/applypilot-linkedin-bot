@@ -52,6 +52,16 @@ An AI-powered LinkedIn Easy Apply chatbot built with **FastAPI**, **Playwright**
    ```
 4. Open that URL in your phone's browser (you can also tap **Share -> Add to Home Screen**).
 
+## Access Control & Super Admin
+
+- **Super Admin**: `ravirko@gmail.com` (`SUPER_ADMIN_EMAIL`) is provisioned automatically as the immutable Super Admin with full dashboard, profile, search, API key, user management, and bot execution access.
+- **First-Time Login**: Leave `SUPER_ADMIN_PASSWORD` empty in `.env` to set your password in the browser on first visit, or set `SUPER_ADMIN_PASSWORD` in `.env` before starting.
+- **Role-Based Access**: Super Admin can invite additional `viewer` (read-only) or `super_admin` accounts from the **Access** tab.
+
+## Workplace Priority Scoring
+
+- When **Prioritize Remote first** is enabled (default), ApplyPilot orders search results and weights match scores so **Remote** roles rank highest (`+15`), followed by **Hybrid** (`+5`), and then **On-site** (`+0`).
+
 ## 24/7 Working Model
 
 - **Continuous Scheduling (`continuous_24_7`)**: Automatically sleeps `poll_interval_minutes` (default `30` min) between search cycles to pick up newly posted jobs.

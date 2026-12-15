@@ -12,7 +12,32 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">in</div>
+        <div>
+          <h1 class="brand-title">ApplyPilot</h1>
+          <p id="auth-subtitle" class="brand-subtitle">Sign in to access your LinkedIn Easy Apply dashboard</p>
+        </div>
+      </div>
+
+      <form id="auth-form" class="stack">
+        <label class="field">
+          <span>Email</span>
+          <input id="auth-email" type="email" required placeholder="ravirko@gmail.com" autocomplete="email" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="auth-password" type="password" required minlength="6" placeholder="Minimum 6 characters" autocomplete="current-password" />
+        </label>
+        <p id="auth-error" class="auth-error hidden"></p>
+        <button id="auth-submit-btn" class="btn btn-primary full-width" type="submit">Sign in</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
     <header class="topbar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">in</div>
@@ -36,14 +61,20 @@
         <button id="pause-btn" class="btn btn-secondary hidden" type="button">Pause</button>
         <button id="resume-btn" class="btn btn-emerald hidden" type="button">Resume</button>
         <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
+
+        <div class="user-box">
+          <span id="user-pill" class="state-badge"></span>
+          <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Sign out</button>
+        </div>
       </div>
     </header>
 
     <main class="workspace">
       <aside class="sidebar" aria-label="Configuration">
         <div class="rail-tabs" role="tablist">
-          <button class="rail-tab active" data-rail="search" role="tab" aria-selected="true">Search &amp; Limits</button>
-          <button class="rail-tab" data-rail="profile" role="tab" aria-selected="false">Candidate &amp; Resume</button>
+          <button class="rail-tab active" data-rail="search" role="tab" aria-selected="true">Search</button>
+          <button class="rail-tab" data-rail="profile" role="tab" aria-selected="false">Profile</button>
+          <button id="access-tab-btn" class="rail-tab hidden" data-rail="access" role="tab" aria-selected="false">Access</button>
         </div>
 
         <section id="rail-search" class="rail-panel active">
@@ -118,6 +149,14 @@
             <label class="field">
               <span>Exclude title keywords (comma-separated)</span>
               <input id="cfg-excluded-titles" type="text" placeholder="e.g. Intern, Principal, PHP" />
+            </label>
+
+            <label class="switch-card">
+              <div>
+                <strong>Prioritize Remote first</strong>
+                <p>Ranks and scores Remote roles highest, followed by Hybrid, then On-site.</p>
+              </div>
+              <input id="cfg-prioritize-remote" type="checkbox" />
             </label>
 
             <label class="switch-card">
@@ -208,6 +247,38 @@
               </label>
               <button class="btn btn-primary full-width" type="submit">Save candidate profile</button>
             </form>
+          </div>
+        </section>
+
+        <section id="rail-access" class="rail-panel">
+          <div class="stack">
+            <div class="upload-box">
+              <div>
+                <strong>Access Control (RBAC)</strong>
+                <p class="muted">Super Admin has full dashboard and bot control; Viewers are read-only.</p>
+              </div>
+            </div>
+            <form id="create-user-form" class="stack">
+              <label class="field">
+                <span>User email</span>
+                <input id="new-user-email" type="email" required placeholder="teammate@example.com" />
+              </label>
+              <div class="field-row">
+                <label class="field">
+                  <span>Password</span>
+                  <input id="new-user-password" type="password" required minlength="6" />
+                </label>
+                <label class="field">
+                  <span>Role</span>
+                  <select id="new-user-role">
+                    <option value="viewer">Viewer (read-only)</option>
+                    <option value="super_admin">Super Admin</option>
+                  </select>
+                </label>
+              </div>
+              <button class="btn btn-primary full-width" type="submit">Add / update user</button>
+            </form>
+            <div id="users-list" class="stack"></div>
           </div>
         </section>
       </aside>

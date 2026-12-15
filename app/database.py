@@ -5,12 +5,15 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from datetime import datetime, timezone
 from app.models import (
     CandidateProfile,
     ChatMessage,
     JobApplicationRecord,
     JobStatus,
     SearchConfig,
+    UserAccount,
+    UserRole,
 )
 
 
@@ -43,6 +46,7 @@ class Database:
                     title TEXT NOT NULL,
                     company TEXT NOT NULL,
                     location TEXT DEFAULT '',
+                    workplace_type TEXT DEFAULT '',
                     job_url TEXT DEFAULT '',
                     match_score INTEGER DEFAULT 0,
                     match_reason TEXT DEFAULT '',
@@ -59,8 +63,32 @@ class Database:
                     tool_events_json TEXT DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    email TEXT PRIMARY KEY,
+                    password_hash TEXT DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'viewer',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (email) REFERENCES users(email) ON DELETE CASCADE
+                );
                 """
             )
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(job_applications)").fetchall()
+            }
+            if "workplace_type" not in cols:
+                conn.execute(
+                    "ALTER TABLE job_applications ADD COLUMN workplace_type TEXT DEFAULT ''"
+                )
 
     def get_profile(self) -> CandidateProfile:
         with self._connect() as conn:
@@ -149,15 +177,16 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO job_applications (
-                    linkedin_job_id, title, company, location, job_url,
+                    linkedin_job_id, title, company, location, workplace_type, job_url,
                     match_score, match_reason, status, answers_json,
                     error_message, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(linkedin_job_id) DO UPDATE SET
                     title = excluded.title,
                     company = excluded.company,
                     location = excluded.location,
+                    workplace_type = excluded.workplace_type,
                     job_url = excluded.job_url,
                     match_score = excluded.match_score,
                     match_reason = excluded.match_reason,
@@ -171,6 +200,7 @@ class Database:
                     record.title,
                     record.company,
                     record.location,
+                    record.workplace_type,
                     record.job_url,
                     record.match_score,
                     record.match_reason,
@@ -260,6 +290,110 @@ class Database:
         with self._connect() as conn:
             conn.execute("DELETE FROM chat_messages")
 
+    def upsert_user(
+        self,
+        email: str,
+        role: UserRole = UserRole.VIEWER,
+        password_hash: str | None = None,
+        force_role: bool = False,
+    ) -> UserAccount:
+        norm = email.strip().lower()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM users WHERE email = ?", (norm,)
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO users (email, password_hash, role, is_active, created_at)
+                    VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (norm, password_hash or "", role.value, now),
+                )
+            else:
+                new_hash = (
+                    password_hash if password_hash is not None else existing["password_hash"]
+                )
+                new_role = role.value if force_role else existing["role"]
+                conn.execute(
+                    """
+                    UPDATE users SET password_hash = ?, role = ?, is_active = 1
+                    WHERE email = ?
+                    """,
+                    (new_hash, new_role, norm),
+                )
+        user = self.get_user(norm)
+        assert user is not None
+        return user
+
+    def get_user(self, email: str) -> UserAccount | None:
+        norm = email.strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?", (norm,)
+            ).fetchone()
+        if not row:
+            return None
+        return UserAccount(
+            email=row["email"],
+            role=UserRole(row["role"]),
+            is_active=bool(row["is_active"]),
+            has_password=bool(row["password_hash"]),
+            created_at=row["created_at"],
+        )
+
+    def get_user_auth(self, email: str) -> dict[str, Any] | None:
+        norm = email.strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ?", (norm,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_users(self) -> list[UserAccount]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+        return [
+            UserAccount(
+                email=r["email"],
+                role=UserRole(r["role"]),
+                is_active=bool(r["is_active"]),
+                has_password=bool(r["password_hash"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def delete_user(self, email: str) -> bool:
+        norm = email.strip().lower()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE email = ?", (norm,))
+            cur = conn.execute("DELETE FROM users WHERE email = ?", (norm,))
+            return cur.rowcount > 0
+
+    def create_session(self, token_hash: str, email: str, expires_at: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (token_hash, email, expires_at, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (token_hash, email.strip().lower(), expires_at, now),
+            )
+
+    def get_session(self, token_hash: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> JobApplicationRecord:
         return JobApplicationRecord(
@@ -268,6 +402,7 @@ class Database:
             title=row["title"],
             company=row["company"],
             location=row["location"],
+            workplace_type=row["workplace_type"] if "workplace_type" in row.keys() else "",
             job_url=row["job_url"],
             match_score=row["match_score"],
             match_reason=row["match_reason"],

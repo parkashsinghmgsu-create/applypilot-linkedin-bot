@@ -136,6 +136,8 @@ def test_auto_resume_on_boot(tmp_path: Path) -> None:
         gemini_api_key="",
         headless=True,
         auto_resume_on_boot=True,
+        super_admin_email="ravirko@gmail.com",
+        super_admin_password="boot-test-password",
         data_dir=tmp_path / "data",
         db_path=db_path,
         browser_profile_dir=tmp_path / "data" / "profile",
@@ -143,7 +145,12 @@ def test_auto_resume_on_boot(tmp_path: Path) -> None:
     )
     app = create_app(settings=settings)
     with TestClient(app) as client:
-        health = client.get("/api/health").json()
-        assert health["bot_state"] in {"running", "sleeping", "paused_for_user"}
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "ravirko@gmail.com", "password": "boot-test-password"},
+        )
+        assert login.status_code == 200
+        status = client.get("/api/status").json()
+        assert status["bot_state"] in {"running", "sleeping", "paused_for_user"}
     # Lifespan shutdown preserves bot_should_run for watchdog restarts
     assert Database(db_path).get_meta("bot_should_run", False) is True

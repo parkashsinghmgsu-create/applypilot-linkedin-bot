@@ -6,6 +6,35 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class UserRole(str, Enum):
+    SUPER_ADMIN = "super_admin"
+    VIEWER = "viewer"
+
+
+class UserAccount(BaseModel):
+    email: str
+    role: UserRole = UserRole.VIEWER
+    is_active: bool = True
+    has_password: bool = False
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class AuthSetupRequest(BaseModel):
+    email: str
+    password: str = Field(min_length=6)
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class CreateUserRequest(BaseModel):
+    email: str
+    password: str = Field(min_length=6)
+    role: UserRole = UserRole.VIEWER
+
+
 class BotState(str, Enum):
     IDLE = "idle"
     RUNNING = "running"
@@ -44,7 +73,8 @@ class CandidateProfile(BaseModel):
 class SearchConfig(BaseModel):
     keywords: str = "Software Engineer"
     location: str = "United States"
-    remote_types: list[str] = Field(default_factory=lambda: ["remote", "hybrid"])
+    remote_types: list[str] = Field(default_factory=lambda: ["remote", "hybrid", "onsite"])
+    prioritize_remote: bool = True
     experience_levels: list[str] = Field(default_factory=lambda: ["mid_senior", "associate"])
     date_posted: str = "past_week"  # any, past_24h, past_week, past_month
     max_applications: int = 15
@@ -65,6 +95,7 @@ class JobApplicationRecord(BaseModel):
     title: str
     company: str
     location: str = ""
+    workplace_type: str = ""  # remote, hybrid, onsite, or ""
     job_url: str = ""
     match_score: int = 0
     match_reason: str = ""
@@ -113,3 +144,4 @@ class JobMatchAssessment(BaseModel):
     score: int = Field(ge=0, le=100)
     should_apply: bool
     reason: str
+    workplace_type: str = ""

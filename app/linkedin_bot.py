@@ -9,7 +9,11 @@ from urllib.parse import urlencode
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from app.ai_service import AIService
+from app.ai_service import (
+    AIService,
+    WORKPLACE_PRIORITY_RANK,
+    classify_workplace_type,
+)
 from app.database import Database
 from app.models import (
     CandidateProfile,
@@ -203,6 +207,11 @@ class LinkedInEasyApplyBot:
                 )
                 break
 
+            if config.prioritize_remote:
+                cards.sort(
+                    key=lambda c: WORKPLACE_PRIORITY_RANK.get(c.get("workplace_type", ""), 2)
+                )
+
             for card in cards:
                 if processed_count >= config.max_applications:
                     break
@@ -340,6 +349,7 @@ class LinkedInEasyApplyBot:
                     "title": title.strip(),
                     "company": company.strip(),
                     "location": location.strip(),
+                    "workplace_type": classify_workplace_type(location, title),
                     "job_url": href or f"{self.base_url}/jobs/view/{job_id}/",
                     "selector_index": str(idx),
                 }
@@ -404,6 +414,7 @@ class LinkedInEasyApplyBot:
                 title=card["title"],
                 company=card["company"],
                 location=card["location"],
+                workplace_type=assessment.workplace_type or card.get("workplace_type", ""),
                 job_url=card["job_url"],
                 match_score=assessment.score,
                 match_reason=assessment.reason,
@@ -424,6 +435,7 @@ class LinkedInEasyApplyBot:
                 title=card["title"],
                 company=card["company"],
                 location=card["location"],
+                workplace_type=assessment.workplace_type or card.get("workplace_type", ""),
                 job_url=card["job_url"],
                 match_score=assessment.score,
                 match_reason=assessment.reason,
@@ -450,6 +462,7 @@ class LinkedInEasyApplyBot:
             title=card["title"],
             company=card["company"],
             location=card["location"],
+            workplace_type=assessment.workplace_type or card.get("workplace_type", ""),
             job_url=card["job_url"],
             match_score=assessment.score,
             match_reason=assessment.reason,

@@ -4,6 +4,9 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const state = {
   botState: "idle",
   ws: null,
+  needsSetup: false,
+  superAdminEmail: "ravirko@gmail.com",
+  currentUser: null,
 };
 
 async function api(path, opts = {}) {
@@ -11,11 +14,49 @@ async function api(path, opts = {}) {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    showAuthGate();
+    throw new Error("Authentication required");
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || "Request failed");
   }
   return res.json();
+}
+
+function showAuthGate() {
+  if (state.ws) {
+    state.ws.close();
+    state.ws = null;
+  }
+  $("#app-shell").classList.add("hidden");
+  $("#auth-gate").classList.remove("hidden");
+
+  const emailInput = $("#auth-email");
+  const subtitle = $("#auth-subtitle");
+  const submitBtn = $("#auth-submit-btn");
+  if (state.needsSetup) {
+    emailInput.value = state.superAdminEmail;
+    emailInput.readOnly = true;
+    subtitle.textContent = `First-time setup: create the Super Admin password for ${state.superAdminEmail}`;
+    submitBtn.textContent = "Create Super Admin password";
+  } else {
+    emailInput.readOnly = false;
+    subtitle.textContent = "Sign in to access your LinkedIn Easy Apply dashboard";
+    submitBtn.textContent = "Sign in";
+  }
+}
+
+function showDashboard(user) {
+  state.currentUser = user;
+  $("#auth-gate").classList.add("hidden");
+  $("#app-shell").classList.remove("hidden");
+
+  const isSuperAdmin = user?.role === "super_admin";
+  const roleLabel = isSuperAdmin ? "Super Admin" : "Viewer";
+  $("#user-pill").textContent = `${user.email} (${roleLabel})`;
+  $("#access-tab-btn").classList.toggle("hidden", !isSuperAdmin);
 }
 
 function appendLog(level, message, timestamp = new Date().toISOString()) {
@@ -90,6 +131,7 @@ function fillConfigForm(cfg) {
   $("#cfg-max-delay").value = cfg.max_delay_seconds ?? 10;
   $("#cfg-excluded-companies").value = (cfg.excluded_companies || []).join(", ");
   $("#cfg-excluded-titles").value = (cfg.excluded_title_keywords || []).join(", ");
+  $("#cfg-prioritize-remote").checked = cfg.prioritize_remote !== false;
   $("#cfg-247").checked = Boolean(cfg.continuous_24_7);
   $("#cfg-dry-run").checked = Boolean(cfg.dry_run);
 
@@ -175,7 +217,8 @@ async function refreshJobs() {
 
     const statusBadge = document.createElement("span");
     statusBadge.className = "state-badge";
-    statusBadge.textContent = `${job.status} (${job.match_score}/100)`;
+    const wp = job.workplace_type ? `${job.workplace_type} • ` : "";
+    statusBadge.textContent = `${wp}${job.status} (${job.match_score}/100)`;
 
     head.append(link, statusBadge);
     card.appendChild(head);
@@ -205,7 +248,39 @@ async function refreshJobs() {
   }
 }
 
+async function refreshUsers() {
+  if (state.currentUser?.role !== "super_admin") return;
+  const users = await api("/api/auth/users");
+  const list = $("#users-list");
+  list.innerHTML = "";
+  for (const u of users) {
+    const row = document.createElement("div");
+    row.className = "switch-card";
+    const info = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = u.email;
+    const sub = document.createElement("p");
+    sub.textContent = `${u.role}${u.has_password ? "" : " (password pending)"}`;
+    info.append(strong, sub);
+    row.appendChild(info);
+
+    if (u.email !== state.superAdminEmail) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-ghost btn-sm";
+      delBtn.type = "button";
+      delBtn.textContent = "Remove";
+      delBtn.addEventListener("click", async () => {
+        await api(`/api/auth/users/${encodeURIComponent(u.email)}`, { method: "DELETE" });
+        await refreshUsers();
+      });
+      row.appendChild(delBtn);
+    }
+    list.appendChild(row);
+  }
+}
+
 function connectWebSocket() {
+  if (state.ws) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws/events`);
   state.ws = ws;
@@ -226,8 +301,15 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
-    setTimeout(connectWebSocket, 2500);
+  ws.onclose = (ev) => {
+    state.ws = null;
+    if (ev.code === 4401) {
+      showAuthGate();
+      return;
+    }
+    setTimeout(() => {
+      if (state.currentUser) connectWebSocket();
+    }, 2500);
   };
 }
 
@@ -238,6 +320,7 @@ function wireTabs() {
       $$(".rail-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $(`#rail-${btn.dataset.rail}`).classList.add("active");
+      if (btn.dataset.rail === "access") refreshUsers();
     });
   });
 
@@ -253,6 +336,48 @@ function wireTabs() {
 }
 
 function wireFormsAndButtons() {
+  $("#auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#auth-error");
+    errEl.classList.add("hidden");
+    const email = $("#auth-email").value.trim();
+    const password = $("#auth-password").value;
+    try {
+      const endpoint = state.needsSetup ? "/api/auth/setup" : "/api/auth/login";
+      const res = await api(endpoint, {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      });
+      state.needsSetup = false;
+      $("#auth-password").value = "";
+      await bootAuthenticatedDashboard(res.user);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  $("#logout-btn").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" });
+    state.currentUser = null;
+    showAuthGate();
+  });
+
+  $("#create-user-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await api("/api/auth/users", {
+      method: "POST",
+      body: JSON.stringify({
+        email: $("#new-user-email").value.trim(),
+        password: $("#new-user-password").value,
+        role: $("#new-user-role").value,
+      }),
+    });
+    $("#new-user-email").value = "";
+    $("#new-user-password").value = "";
+    await refreshUsers();
+  });
+
   $("#save-key-btn").addEventListener("click", async () => {
     const key = $("#gemini-key-input").value.trim();
     const res = await api("/api/settings/api-key", {
@@ -288,6 +413,7 @@ function wireFormsAndButtons() {
       keywords: $("#cfg-keywords").value.trim(),
       location: $("#cfg-location").value.trim(),
       remote_types: remoteTypes,
+      prioritize_remote: $("#cfg-prioritize-remote").checked,
       date_posted: $("#cfg-date-posted").value,
       max_applications: Number($("#cfg-max-apps").value || 15),
       max_applications_per_day: Number($("#cfg-max-daily").value || 25),
@@ -391,17 +517,29 @@ function wireFormsAndButtons() {
   });
 }
 
-async function init() {
-  wireTabs();
-  wireFormsAndButtons();
-  const [health, chatHistory] = await Promise.all([
-    api("/api/health"),
+async function bootAuthenticatedDashboard(user) {
+  showDashboard(user);
+  const [status, chatHistory] = await Promise.all([
+    api("/api/status"),
     api("/api/chat"),
   ]);
-  renderStatus(health);
+  renderStatus(status);
   renderChatMessages(chatHistory);
   await refreshJobs();
   connectWebSocket();
+}
+
+async function init() {
+  wireTabs();
+  wireFormsAndButtons();
+  const me = await api("/api/auth/me");
+  state.needsSetup = me.needs_setup;
+  state.superAdminEmail = me.super_admin_email || "ravirko@gmail.com";
+  if (!me.authenticated) {
+    showAuthGate();
+    return;
+  }
+  await bootAuthenticatedDashboard(me.user);
 }
 
 init().catch((err) => appendLog("error", err.message));

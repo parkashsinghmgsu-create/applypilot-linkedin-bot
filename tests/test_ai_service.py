@@ -27,6 +27,27 @@ def test_fallback_resume_extraction_and_exclusions() -> None:
     assert blocked_title.should_apply is False
 
 
+def test_workplace_priority_scoring_remote_hybrid_onsite() -> None:
+    ai = AIService(api_key="")
+    profile = CandidateProfile(skills=["Python", "FastAPI"], years_of_experience=5)
+    cfg = SearchConfig(keywords="Python Engineer", min_match_score=40, prioritize_remote=True)
+
+    remote_eval = ai.evaluate_job_match(
+        "Python Engineer", "Alpha", "Austin, TX (Remote)", "Python FastAPI role", profile, cfg
+    )
+    hybrid_eval = ai.evaluate_job_match(
+        "Python Engineer", "Alpha", "Austin, TX (Hybrid)", "Python FastAPI role", profile, cfg
+    )
+    onsite_eval = ai.evaluate_job_match(
+        "Python Engineer", "Alpha", "Austin, TX (On-site)", "Python FastAPI role", profile, cfg
+    )
+
+    assert remote_eval.workplace_type == "remote"
+    assert hybrid_eval.workplace_type == "hybrid"
+    assert onsite_eval.workplace_type == "onsite"
+    assert remote_eval.score > hybrid_eval.score > onsite_eval.score
+
+
 def test_deterministic_and_heuristic_screening_answers() -> None:
     ai = AIService(api_key="")
     profile = CandidateProfile(

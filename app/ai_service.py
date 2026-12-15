@@ -58,7 +58,7 @@ CHAT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "update_search_config",
-        "description": "Update LinkedIn job search filters, 24/7 continuous loop settings, or automation limits (keywords, location, remote_types, experience_levels, date_posted, max_applications, max_applications_per_day, continuous_24_7, poll_interval_minutes, min_match_score, dry_run, excluded_companies, excluded_title_keywords).",
+        "description": "Update LinkedIn job search filters, 24/7 continuous loop settings, or automation limits (keywords, location, remote_types, prioritize_remote, experience_levels, date_posted, max_applications, max_applications_per_day, continuous_24_7, poll_interval_minutes, min_match_score, dry_run, excluded_companies, excluded_title_keywords).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -68,6 +68,7 @@ CHAT_TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string", "enum": ["remote", "hybrid", "onsite"]},
                 },
+                "prioritize_remote": {"type": "boolean"},
                 "experience_levels": {
                     "type": "array",
                     "items": {
@@ -159,6 +160,43 @@ CHAT_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+WORKPLACE_PRIORITY_RANK: dict[str, int] = {
+    "remote": 0,
+    "hybrid": 1,
+    "": 2,
+    "onsite": 3,
+}
+
+WORKPLACE_SCORE_BOOST: dict[str, int] = {
+    "remote": 15,
+    "hybrid": 5,
+    "onsite": 0,
+    "": 0,
+}
+
+
+def classify_workplace_type(
+    location: str, title: str = "", description: str = ""
+) -> str:
+    """Detect workplace arrangement (remote > hybrid > onsite) from job metadata."""
+    primary = f"{location} {title}".lower()
+    if re.search(r"\bremote\b", primary):
+        return "remote"
+    if re.search(r"\bhybrid\b", primary):
+        return "hybrid"
+    if re.search(r"\bon[\s-]?site\b", primary):
+        return "onsite"
+
+    desc = description[:2500].lower()
+    if re.search(r"\b(fully remote|100% remote|remote-first|work from home)\b", desc):
+        return "remote"
+    if re.search(r"\bhybrid\b", desc):
+        return "hybrid"
+    if re.search(r"\bon[\s-]?site\b", desc):
+        return "onsite"
+    return ""
+
+
 class AIService:
     """Gemini-powered conversational agent, resume parser, job matcher, and form-filler."""
 
@@ -237,12 +275,15 @@ class AIService:
         title_lower = job_title.lower()
         company_lower = company.lower()
 
+        workplace_type = classify_workplace_type(location, job_title, description)
+
         for blocked in config.excluded_companies:
             if blocked.strip() and blocked.strip().lower() in company_lower:
                 return JobMatchAssessment(
                     score=0,
                     should_apply=False,
                     reason=f"Excluded company match: {blocked}",
+                    workplace_type=workplace_type,
                 )
 
         for blocked_kw in config.excluded_title_keywords:
@@ -251,14 +292,19 @@ class AIService:
                     score=0,
                     should_apply=False,
                     reason=f"Excluded title keyword: {blocked_kw}",
+                    workplace_type=workplace_type,
                 )
 
         if not self._client or not (profile.resume_text or profile.skills):
-            return self._fallback_job_match(job_title, description, profile, config)
+            return self._fallback_job_match(
+                job_title, location, description, profile, config, workplace_type
+            )
 
         try:
             prompt = (
                 "Score how well this job matches the candidate on a 0-100 scale.\n"
+                "Workplace priority: Remote roles have highest priority, followed by Hybrid, then On-site.\n"
+                f"Detected workplace type: {workplace_type or 'unspecified'}.\n"
                 f"Minimum required score to apply: {config.min_match_score}.\n\n"
                 f"Job Title: {job_title}\nCompany: {company}\nLocation: {location}\n"
                 f"Job Description:\n{description[:6000]}\n\n"
@@ -279,10 +325,18 @@ class AIService:
             assessment = JobMatchAssessment.model_validate_json(
                 interaction.output_text or "{}"
             )
+            resolved_wt = workplace_type or assessment.workplace_type
+            boost = WORKPLACE_SCORE_BOOST.get(resolved_wt, 0) if config.prioritize_remote else 0
+            assessment.score = max(0, min(100, assessment.score + boost))
+            assessment.workplace_type = resolved_wt
+            if boost > 0:
+                assessment.reason = f"{assessment.reason} [priority: {resolved_wt} +{boost}]"
             assessment.should_apply = assessment.score >= config.min_match_score
             return assessment
         except Exception:
-            return self._fallback_job_match(job_title, description, profile, config)
+            return self._fallback_job_match(
+                job_title, location, description, profile, config, workplace_type
+            )
 
     def answer_screening_questions(
         self,
@@ -556,21 +610,27 @@ class AIService:
     @staticmethod
     def _fallback_job_match(
         job_title: str,
+        location: str,
         description: str,
         profile: CandidateProfile,
         config: SearchConfig,
+        workplace_type: str = "",
     ) -> JobMatchAssessment:
         haystack = f"{job_title}\n{description}".lower()
         keywords = [k.strip().lower() for k in config.keywords.split() if len(k.strip()) > 2]
         skill_hits = sum(1 for s in profile.skills if s.lower() in haystack)
         kw_hits = sum(1 for k in keywords if k in haystack)
 
-        score = 50 + min(30, skill_hits * 8) + min(20, kw_hits * 10)
-        score = max(0, min(100, score))
+        wt = workplace_type or classify_workplace_type(location, job_title, description)
+        boost = WORKPLACE_SCORE_BOOST.get(wt, 0) if config.prioritize_remote else 0
+        base_score = 45 + min(30, skill_hits * 8) + min(15, kw_hits * 8)
+        score = max(0, min(100, base_score + boost))
+        wt_note = f", workplace={wt} (+{boost})" if wt and boost else (f", workplace={wt}" if wt else "")
         return JobMatchAssessment(
             score=score,
             should_apply=score >= config.min_match_score,
-            reason=f"Keyword/skill heuristic match ({skill_hits} skills, {kw_hits} search terms).",
+            reason=f"Keyword/skill match ({skill_hits} skills, {kw_hits} search terms{wt_note}).",
+            workplace_type=wt,
         )
 
     @staticmethod

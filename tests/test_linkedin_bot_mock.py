@@ -16,10 +16,15 @@ MOCK_JOBS_HTML = """<!DOCTYPE html>
 <head><title>LinkedIn Jobs Mock</title></head>
 <body>
   <ul class="jobs-search__results-list">
+    <li class="jobs-search-results__list-item" data-occludable-job-id="9000">
+      <a class="job-card-container__link job-card-list__title" href="/jobs/view/9000/">Senior Python Engineer</a>
+      <div class="job-card-container__primary-description">Onsite Corp</div>
+      <div class="job-card-container__metadata-item">New York, NY (On-site)</div>
+    </li>
     <li class="jobs-search-results__list-item" data-occludable-job-id="9001">
       <a class="job-card-container__link job-card-list__title" href="/jobs/view/9001/">Senior Python Engineer</a>
       <div class="job-card-container__primary-description">Acme Cloud</div>
-      <div class="job-card-container__metadata-item">Remote</div>
+      <div class="job-card-container__metadata-item">Austin, TX (Remote)</div>
     </li>
   </ul>
 
@@ -166,6 +171,9 @@ async def test_easy_apply_dry_run_live_and_captcha_pause(
         assert dry_summary["dry_run"] == 1
         assert dry_summary["applied"] == 0
         jobs = db.list_jobs()
+        # Even though On-site (9000) appeared first in DOM, Remote (9001) must be prioritized first
+        assert jobs[0].linkedin_job_id == "9001"
+        assert jobs[0].workplace_type == "remote"
         assert jobs[0].status == JobStatus.DRY_RUN
         assert len(jobs[0].answers_json) >= 4
 

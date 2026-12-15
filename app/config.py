@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     headless: bool = False
     auto_resume_on_boot: bool = True
 
+    # Access Control (Super Admin)
+    super_admin_email: str = "ravirko@gmail.com"
+    super_admin_password: str = ""
+    session_ttl_hours: int = 168
+
     base_dir: Path = Path(__file__).resolve().parent.parent
     data_dir: Path = Path(__file__).resolve().parent.parent / "data"
     db_path: Path = Path(__file__).resolve().parent.parent / "data" / "app.db"
