@@ -686,6 +686,8 @@ class AIService:
         haystack = f"{job_title}\n{description}".lower()
         keywords = [k.strip().lower() for k in config.keywords.split() if len(k.strip()) > 2]
         skill_hits = sum(1 for s in profile.skills if s.lower() in haystack)
+        if "search engine optimization" in haystack and "seo" in [s.lower() for s in profile.skills]:
+            skill_hits += 1
         kw_hits = sum(1 for k in keywords if k in haystack)
 
         wt = workplace_type or classify_workplace_type(location, job_title, description)

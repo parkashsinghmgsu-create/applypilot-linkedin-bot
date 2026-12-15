@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import re
 from pathlib import Path
@@ -525,7 +526,12 @@ class LinkedInEasyApplyBot:
                 pass
             if tag_name == "a":
                 href = await el.get_attribute("href") or ""
+                card_root = el.locator(
+                    "xpath=ancestor::*[self::li or contains(@class,'job-card')][1]"
+                ).first
+                root_el = card_root if await card_root.count() > 0 else el
             else:
+                root_el = el
                 link = el.locator("a[href*='/jobs/view/'], a").first
                 if await link.count() > 0:
                     href = await link.get_attribute("href") or ""
@@ -542,7 +548,7 @@ class LinkedInEasyApplyBot:
             seen.add(job_id)
 
             title = await self._first_text(
-                el,
+                root_el,
                 [
                     "a.job-card-list__title--link",
                     ".job-card-list__title",
@@ -554,7 +560,7 @@ class LinkedInEasyApplyBot:
                 default=(await el.inner_text(timeout=500)).strip() if tag_name == "a" else "Unknown Role",
             )
             company = await self._first_text(
-                el,
+                root_el,
                 [
                     ".artdeco-entity-lockup__subtitle",
                     ".job-card-container__primary-description",
@@ -563,7 +569,7 @@ class LinkedInEasyApplyBot:
                 default="Unknown Company",
             )
             location = await self._first_text(
-                el,
+                root_el,
                 [
                     ".artdeco-entity-lockup__caption",
                     ".job-card-container__metadata-wrapper",
@@ -627,6 +633,10 @@ class LinkedInEasyApplyBot:
                 ".jobs-box__html-content",
                 "#job-details",
                 "[data-testid='job-description']",
+                "[data-testid='expandable-text-box']",
+                ".job-details-about-the-job-module__description",
+                "section:has(h2:has-text('About the job'))",
+                "main",
             ],
             default="",
         )
@@ -669,12 +679,14 @@ class LinkedInEasyApplyBot:
             "a.jobs-apply-button:has-text('Easy Apply')",
             "button[id^='jobs-apply-button']:has-text('Easy Apply')",
             "button[aria-label^='Easy Apply to']",
+            "a[aria-label^='Easy Apply to']",
             "button[aria-label*='Easy Apply']:not([aria-label*='filter'])",
+            "button:has-text('Easy Apply'):not([aria-label*='filter'])",
         ]
         easy_apply_btn = await self._find_first_visible(page, easy_apply_selectors)
         if easy_apply_btn is None and card["job_url"] and "/jobs/view/" not in page.url:
             await self._safe_goto(page, card["job_url"])
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(1800)
             easy_apply_btn = await self._find_first_visible(page, easy_apply_selectors)
 
         if easy_apply_btn is None:
@@ -692,29 +704,34 @@ class LinkedInEasyApplyBot:
             )
 
         await easy_apply_btn.scroll_into_view_if_needed()
-        await easy_apply_btn.click()
+        try:
+            await easy_apply_btn.click(timeout=5000)
+        except Exception:
+            await easy_apply_btn.click(force=True)
+
         modal_selectors = (
             ".jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal'], "
-            "div.artdeco-modal[role='dialog'], [role='dialog']"
+            "div.artdeco-modal[role='dialog'], [role='dialog'], "
+            "div[data-testid='easy-apply-modal']"
         )
         modal_opened = False
-        try:
-            await page.wait_for_selector(modal_selectors, timeout=4500)
-            modal_opened = True
-        except Exception:
-            modal_opened = False
+        for _ in range(10):
+            if await self._find_modal_root(page) is not None:
+                modal_opened = True
+                break
+            await page.wait_for_timeout(450)
 
         if not modal_opened and card["job_url"] and "/jobs/view/" not in page.url:
             await self._safe_goto(page, card["job_url"])
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(1800)
             direct_btn = await self._find_first_visible(page, easy_apply_selectors)
             if direct_btn is not None:
                 await direct_btn.scroll_into_view_if_needed()
-                await direct_btn.click()
-                try:
-                    await page.wait_for_selector(modal_selectors, timeout=4500)
-                except Exception:
-                    await page.wait_for_timeout(700)
+                await direct_btn.click(force=True)
+                for _ in range(10):
+                    if await self._find_modal_root(page) is not None:
+                        break
+                    await page.wait_for_timeout(450)
 
         status, captured_answers, error_msg = await self._walk_easy_apply_modal(
             page=page,
@@ -741,6 +758,42 @@ class LinkedInEasyApplyBot:
             error_message=error_msg,
         )
 
+    async def _find_modal_root(self, page: Page) -> Any | None:
+        modal_list = [
+            ".jobs-easy-apply-modal",
+            "[data-test-modal-id='easy-apply-modal']",
+            "div.artdeco-modal[role='dialog']",
+            "[role='dialog']",
+            "div[data-testid='easy-apply-modal']",
+        ]
+        modal = await self._find_first_visible(page, modal_list)
+        if modal is not None:
+            return modal
+        for frame in page.frames:
+            if frame == page.main_frame:
+                continue
+            modal = await self._find_first_visible(
+                frame, [*modal_list, "form:has(button:has-text('Next'), button:has-text('Submit application'))"]
+            )
+            if modal is not None:
+                return modal
+        return None
+
+    async def _dump_modal_diag(self, page: Page, job_id: str) -> None:
+        try:
+            diag_path = self.profile_dir.parent / "last_dom_diag.json"
+            btns = await page.locator("button, a.jobs-apply-button").all_inner_texts()
+            diag = {
+                "job_id": job_id,
+                "url": page.url,
+                "frames": [f.url for f in page.frames],
+                "dialogs_count": await page.locator("[role='dialog'], .artdeco-modal").count(),
+                "apply_buttons_text": [re.sub(r"\s+", " ", b).strip() for b in btns if "apply" in b.lower()][:15],
+            }
+            diag_path.write_text(json.dumps(diag, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     async def _walk_easy_apply_modal(
         self,
         page: Page,
@@ -752,11 +805,9 @@ class LinkedInEasyApplyBot:
         emit: Callable[[str, dict[str, Any]], Awaitable[None]],
         wait_if_paused: Callable[[], Awaitable[bool]],
     ) -> tuple[JobStatus, list[dict[str, Any]], str]:
-        modal = await self._find_first_visible(
-            page,
-            [".jobs-easy-apply-modal", "[data-test-modal-id='easy-apply-modal']", "[role='dialog']"],
-        )
+        modal = await self._find_modal_root(page)
         if modal is None:
+            await self._dump_modal_diag(page, job_title)
             return JobStatus.FAILED, [], "Easy Apply modal did not open."
 
         all_answers: list[dict[str, Any]] = []
