@@ -295,15 +295,32 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not read resume: {exc}") from exc
 
+        if len(text.strip()) < 80 and suffix == ".pdf" and ai.is_configured:
+            ocr_text = ai.extract_pdf_text_with_gemini(dest)
+            if ocr_text:
+                text = ocr_text
+
         existing = db.get_profile()
         existing.resume_path = str(dest)
         parsed = ai.parse_resume_to_profile(text, existing)
         saved = db.save_profile(parsed)
         await orchestrator.broadcast("state", orchestrator.get_status())
-        await orchestrator.broadcast(
-            "log",
-            {"level": "success", "message": f"Parsed resume '{filename}' ({len(text)} chars)."},
-        )
+        if not text.strip():
+            await orchestrator.broadcast(
+                "log",
+                {
+                    "level": "warning",
+                    "message": (
+                        f"'{filename}' appears to be an image/scanned PDF with no selectable text. "
+                        "Set GEMINI_API_KEY first so Gemini can OCR it, or upload a text-based PDF/TXT."
+                    ),
+                },
+            )
+        else:
+            await orchestrator.broadcast(
+                "log",
+                {"level": "success", "message": f"Parsed resume '{filename}' ({len(text)} chars)."},
+            )
         return saved
 
     @app.get("/api/config")

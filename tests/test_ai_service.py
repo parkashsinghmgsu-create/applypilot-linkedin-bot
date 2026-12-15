@@ -48,6 +48,24 @@ def test_workplace_priority_scoring_remote_hybrid_onsite() -> None:
     assert remote_eval.score > hybrid_eval.score > onsite_eval.score
 
 
+def test_gemini_pdf_ocr_fallback(tmp_path) -> None:
+    ai = AIService(api_key="fake-key")
+    pdf_file = tmp_path / "scanned.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4 fake scanned bytes")
+
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(output_text="Ravi Ojha\nravirko@gmail.com\nDigital Marketing Manager\nSkills: SEO, Google Ads")
+
+    ai._client = SimpleNamespace(interactions=SimpleNamespace(create=fake_create))
+    text = ai.extract_pdf_text_with_gemini(pdf_file)
+    assert "Ravi Ojha" in text
+    assert captured["input"][1]["type"] == "document"
+    assert captured["input"][1]["mime_type"] == "application/pdf"
+
+
 def test_deterministic_and_heuristic_screening_answers() -> None:
     ai = AIService(api_key="")
     profile = CandidateProfile(

@@ -119,8 +119,60 @@ class LinkedInEasyApplyBot:
 
     async def open_for_login(self) -> str:
         page = await self.ensure_browser()
-        await page.goto(f"{self.base_url}/login", wait_until="domcontentloaded")
+        await self._safe_goto(page, f"{self.base_url}/login")
         return page.url
+
+    async def _safe_goto(self, page: Page, url: str) -> None:
+        """Navigate cleanly even when LinkedIn triggers an immediate client-side redirect."""
+        for attempt in range(2):
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                return
+            except Exception as exc:
+                msg = str(exc)
+                if "ERR_ABORTED" in msg and attempt == 0:
+                    await page.wait_for_timeout(1500)
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except Exception:
+                        pass
+                    return
+                if attempt == 1:
+                    raise
+                await page.wait_for_timeout(1000)
+
+    async def _wait_for_search_results(self, page: Page) -> None:
+        """Wait for LinkedIn SPA job cards or an empty-results / challenge state."""
+        card_selector = (
+            "li.jobs-search-results__list-item, "
+            "li.scaffold-layout__list-item, "
+            "li[data-occludable-job-id], "
+            "[data-job-id], "
+            "a[href*='/jobs/view/']"
+        )
+        for _ in range(24):
+            if await self.detect_security_challenge(page):
+                return
+            if await page.locator(card_selector).count() > 0:
+                # Scroll the job list container briefly to trigger lazy rendering
+                for list_sel in (
+                    ".jobs-search-results-list",
+                    ".scaffold-layout__list",
+                    "ul.scaffold-layout__list-container",
+                ):
+                    loc = page.locator(list_sel).first
+                    if await loc.count() > 0:
+                        try:
+                            await loc.evaluate("el => { el.scrollTop = 600; }")
+                            await page.wait_for_timeout(400)
+                            await loc.evaluate("el => { el.scrollTop = 0; }")
+                        except Exception:
+                            pass
+                        break
+                return
+            if await page.locator(".jobs-search-no-results-banner").count() > 0:
+                return
+            await page.wait_for_timeout(500)
 
     async def close(self) -> None:
         async with self._lock:
@@ -189,8 +241,8 @@ class LinkedInEasyApplyBot:
 
             search_url = build_search_url(config, self.base_url, start=page_offset)
             await emit("log", {"level": "info", "message": f"Navigating to job search (offset {page_offset})"})
-            await page.goto(search_url, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1500)
+            await self._safe_goto(page, search_url)
+            await self._wait_for_search_results(page)
 
             challenge = await self.detect_security_challenge(page)
             if challenge:
@@ -284,7 +336,10 @@ class LinkedInEasyApplyBot:
         selectors = [
             "li.jobs-search-results__list-item",
             "li[data-occludable-job-id]",
+            "li.scaffold-layout__list-item",
+            "div.job-card-container[data-job-id]",
             "[data-job-id]",
+            "a[href*='/jobs/view/']",
         ]
         locator = None
         for sel in selectors:
@@ -299,9 +354,24 @@ class LinkedInEasyApplyBot:
         seen: set[str] = set()
         for idx in range(count):
             el = locator.nth(idx)
+            href = ""
+            tag_name = ""
+            try:
+                tag_name = await el.evaluate("e => e.tagName.toLowerCase()")
+            except Exception:
+                pass
+            if tag_name == "a":
+                href = await el.get_attribute("href") or ""
+            else:
+                link = el.locator("a[href*='/jobs/view/'], a").first
+                if await link.count() > 0:
+                    href = await link.get_attribute("href") or ""
+
+            href_match = re.search(r"/jobs/view/(\d+)", href)
             job_id = (
                 await el.get_attribute("data-occludable-job-id")
                 or await el.get_attribute("data-job-id")
+                or (href_match.group(1) if href_match else "")
                 or f"job-{idx}"
             )
             if job_id in seen:
@@ -311,18 +381,20 @@ class LinkedInEasyApplyBot:
             title = await self._first_text(
                 el,
                 [
+                    "a.job-card-list__title--link",
                     ".job-card-list__title",
                     "a.job-card-container__link",
                     "[data-testid='job-title']",
+                    "strong",
                     "a",
                 ],
-                default="Unknown Role",
+                default=(await el.inner_text(timeout=500)).strip() if tag_name == "a" else "Unknown Role",
             )
             company = await self._first_text(
                 el,
                 [
-                    ".job-card-container__primary-description",
                     ".artdeco-entity-lockup__subtitle",
+                    ".job-card-container__primary-description",
                     "[data-testid='company-name']",
                 ],
                 default="Unknown Company",
@@ -330,16 +402,13 @@ class LinkedInEasyApplyBot:
             location = await self._first_text(
                 el,
                 [
-                    ".job-card-container__metadata-item",
                     ".artdeco-entity-lockup__caption",
+                    ".job-card-container__metadata-wrapper",
+                    ".job-card-container__metadata-item",
                     "[data-testid='job-location']",
                 ],
                 default="",
             )
-            href = ""
-            link = el.locator("a").first
-            if await link.count() > 0:
-                href = await link.get_attribute("href") or ""
             if href and href.startswith("/"):
                 href = f"{self.base_url}{href}"
 

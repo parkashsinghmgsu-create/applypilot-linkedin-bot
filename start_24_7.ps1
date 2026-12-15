@@ -12,6 +12,15 @@ $PidFile = Join-Path $LogDir "watchdog.pid"
 Set-Content -Path $PidFile -Value $PID -Encoding ascii
 $env:PYTHONUNBUFFERED = "1"
 
+$Port = 8000
+$EnvFile = Join-Path $Root ".env"
+if (Test-Path $EnvFile) {
+    $portLine = Get-Content $EnvFile | Where-Object { $_ -match '^\s*PORT\s*=\s*(\d+)' } | Select-Object -First 1
+    if ($portLine -match '(\d+)') {
+        $Port = [int]$Matches[1]
+    }
+}
+
 function Write-WatchdogLog {
     param([string]$Message)
     if (Test-Path $WatchdogLog) {
@@ -24,12 +33,27 @@ function Write-WatchdogLog {
     Add-Content -Path $WatchdogLog -Value "[$ts] $Message"
 }
 
-Write-Host "Starting ApplyPilot 24/7 watchdog (PID $PID) in $Root ..."
-Write-Host "Open http://127.0.0.1:8000 in your browser. Press Ctrl+C (or run .\stop_24_7.ps1) to stop."
+function Clear-PortListener {
+    param([int]$TargetPort)
+    $conns = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+        $ownerPid = $c.OwningProcess
+        if ($ownerPid -and $ownerPid -ne $PID) {
+            $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            Write-WatchdogLog "Clearing stale listener on port $TargetPort (PID $ownerPid, Name=$($proc.ProcessName))..."
+            Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+Write-Host "Starting ApplyPilot 24/7 watchdog (PID $PID, port $Port) in $Root ..."
+Write-Host "Open http://127.0.0.1:$Port in your browser. Press Ctrl+C (or run .\stop_24_7.ps1) to stop."
 
 $BackoffSeconds = 5
 
 while ($true) {
+    Clear-PortListener -TargetPort $Port
     $startedAt = Get-Date
     Write-WatchdogLog "Launching ApplyPilot server..."
     $exitCode = 1

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from google import genai
@@ -214,6 +216,33 @@ class AIService:
     def set_api_key(self, api_key: str) -> None:
         self._api_key = api_key.strip()
         self._client = genai.Client(api_key=self._api_key) if self._api_key else None
+
+    def extract_pdf_text_with_gemini(self, pdf_path: Path) -> str:
+        """Use Gemini multimodal document understanding when a PDF has no selectable text."""
+        if not self._client or not pdf_path.exists():
+            return ""
+        try:
+            pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("utf-8")
+            interaction = self._client.interactions.create(
+                model=self.model,
+                input=[
+                    {
+                        "type": "text",
+                        "text": (
+                            "Extract the complete plain text of this resume accurately, "
+                            "preserving contact details, work history, education, and skills."
+                        ),
+                    },
+                    {
+                        "type": "document",
+                        "data": pdf_b64,
+                        "mime_type": "application/pdf",
+                    },
+                ],
+            )
+            return (interaction.output_text or "").strip()
+        except Exception:
+            return ""
 
     def parse_resume_to_profile(
         self, resume_text: str, existing: CandidateProfile
