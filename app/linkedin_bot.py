@@ -573,10 +573,17 @@ class LinkedInEasyApplyBot:
         if await card_locator.count() > 0:
             await card_locator.scroll_into_view_if_needed()
             await card_locator.click()
-            await page.wait_for_timeout(900)
+            try:
+                await page.wait_for_selector(
+                    ".jobs-details__main-content, .jobs-description__content, #job-details, button.jobs-apply-button",
+                    timeout=5000,
+                )
+            except Exception:
+                pass
+            await page.wait_for_timeout(1200)
         elif card["job_url"]:
-            await page.goto(card["job_url"], wait_until="domcontentloaded")
-            await page.wait_for_timeout(900)
+            await self._safe_goto(page, card["job_url"])
+            await page.wait_for_timeout(1200)
 
         challenge = await self.detect_security_challenge(page)
         if challenge:
@@ -622,14 +629,23 @@ class LinkedInEasyApplyBot:
                 status=JobStatus.SKIPPED,
             )
 
-        easy_apply_btn = await self._find_first_visible(
-            page,
-            [
-                "button.jobs-apply-button:has-text('Easy Apply')",
-                "button[aria-label*='Easy Apply']",
-                "button:has-text('Easy Apply')",
-            ],
-        )
+        easy_apply_selectors = [
+            ".jobs-apply-button--top-card button.jobs-apply-button:has-text('Easy Apply')",
+            ".jobs-s-apply button:has-text('Easy Apply')",
+            ".jobs-details__main-content button:has-text('Easy Apply')",
+            ".jobs-search__job-details--wrapper button:has-text('Easy Apply')",
+            "button.jobs-apply-button:has-text('Easy Apply')",
+            "a.jobs-apply-button:has-text('Easy Apply')",
+            "button[id^='jobs-apply-button']:has-text('Easy Apply')",
+            "button[aria-label^='Easy Apply to']",
+            "button[aria-label*='Easy Apply']:not([aria-label*='filter'])",
+        ]
+        easy_apply_btn = await self._find_first_visible(page, easy_apply_selectors)
+        if easy_apply_btn is None and card["job_url"] and "/jobs/view/" not in page.url:
+            await self._safe_goto(page, card["job_url"])
+            await page.wait_for_timeout(1500)
+            easy_apply_btn = await self._find_first_visible(page, easy_apply_selectors)
+
         if easy_apply_btn is None:
             return JobApplicationRecord(
                 linkedin_job_id=card["job_id"],
@@ -646,13 +662,28 @@ class LinkedInEasyApplyBot:
 
         await easy_apply_btn.scroll_into_view_if_needed()
         await easy_apply_btn.click()
+        modal_selectors = (
+            ".jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal'], "
+            "div.artdeco-modal[role='dialog'], [role='dialog']"
+        )
+        modal_opened = False
         try:
-            await page.wait_for_selector(
-                ".jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal'], div.artdeco-modal[role='dialog'], [role='dialog']",
-                timeout=4000,
-            )
+            await page.wait_for_selector(modal_selectors, timeout=4500)
+            modal_opened = True
         except Exception:
-            await page.wait_for_timeout(700)
+            modal_opened = False
+
+        if not modal_opened and card["job_url"] and "/jobs/view/" not in page.url:
+            await self._safe_goto(page, card["job_url"])
+            await page.wait_for_timeout(1500)
+            direct_btn = await self._find_first_visible(page, easy_apply_selectors)
+            if direct_btn is not None:
+                await direct_btn.scroll_into_view_if_needed()
+                await direct_btn.click()
+                try:
+                    await page.wait_for_selector(modal_selectors, timeout=4500)
+                except Exception:
+                    await page.wait_for_timeout(700)
 
         status, captured_answers, error_msg = await self._walk_easy_apply_modal(
             page=page,
