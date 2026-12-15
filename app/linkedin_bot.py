@@ -1,0 +1,794 @@
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlencode
+
+from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+
+from app.ai_service import AIService
+from app.database import Database
+from app.models import (
+    CandidateProfile,
+    JobApplicationRecord,
+    JobStatus,
+    ScreeningAnswer,
+    ScreeningQuestion,
+    SearchConfig,
+)
+
+
+class SecurityChallengeDetected(Exception):
+    """Raised when LinkedIn presents a CAPTCHA, 2FA, or login wall."""
+
+
+class BotPausedOrStopped(Exception):
+    """Raised when the user pauses or stops the run."""
+
+
+REMOTE_MAP = {"onsite": "1", "remote": "2", "hybrid": "3"}
+EXP_MAP = {
+    "internship": "1",
+    "entry": "2",
+    "associate": "3",
+    "mid_senior": "4",
+    "director": "5",
+    "executive": "6",
+}
+DATE_MAP = {
+    "any": "",
+    "past_24h": "r86400",
+    "past_week": "r604800",
+    "past_month": "r2592000",
+}
+
+
+def build_search_url(
+    config: SearchConfig, base_url: str = "https://www.linkedin.com", start: int = 0
+) -> str:
+    params: dict[str, str] = {
+        "keywords": config.keywords,
+        "location": config.location,
+        "f_AL": "true",  # Easy Apply only
+        "start": str(start),
+    }
+    wt = [REMOTE_MAP[r] for r in config.remote_types if r in REMOTE_MAP]
+    if wt:
+        params["f_WT"] = ",".join(wt)
+    exp = [EXP_MAP[e] for e in config.experience_levels if e in EXP_MAP]
+    if exp:
+        params["f_E"] = ",".join(exp)
+    tpr = DATE_MAP.get(config.date_posted, "")
+    if tpr:
+        params["f_TPR"] = tpr
+    return f"{base_url.rstrip('/')}/jobs/search/?{urlencode(params)}"
+
+
+class LinkedInEasyApplyBot:
+    """Playwright-backed browser session and Easy Apply automation engine."""
+
+    def __init__(
+        self,
+        profile_dir: Path,
+        db: Database,
+        ai: AIService,
+        headless: bool = False,
+        base_url: str = "https://www.linkedin.com",
+    ) -> None:
+        self.profile_dir = profile_dir
+        self.db = db
+        self.ai = ai
+        self.headless = headless
+        self.base_url = base_url.rstrip("/")
+
+        self._playwright: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def is_browser_open(self) -> bool:
+        return self._context is not None and self._page is not None and not self._page.is_closed()
+
+    async def ensure_browser(self) -> Page:
+        async with self._lock:
+            if self.is_browser_open and self._page is not None:
+                return self._page
+
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            self._playwright = await async_playwright().start()
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self.profile_dir),
+                headless=self.headless,
+                viewport={"width": 1366, "height": 900},
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            self._page = (
+                self._context.pages[0]
+                if self._context.pages
+                else await self._context.new_page()
+            )
+            return self._page
+
+    async def open_for_login(self) -> str:
+        page = await self.ensure_browser()
+        await page.goto(f"{self.base_url}/login", wait_until="domcontentloaded")
+        return page.url
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._context is not None:
+                await self._context.close()
+                self._context = None
+                self._page = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
+
+    async def detect_security_challenge(self, page: Page) -> str | None:
+        url = page.url.lower()
+        if any(
+            token in url
+            for token in ("/checkpoint", "/challenge", "/uas/login", "authwall")
+        ):
+            return f"LinkedIn sign-in or security verification required ({page.url})."
+
+        challenge_selectors = [
+            "iframe[src*='captcha']",
+            "iframe[src*='recaptcha']",
+            "iframe[src*='arkose']",
+            "iframe[src*='turnstile']",
+            "#captcha-internal",
+            "input[name='pin']",
+        ]
+        for selector in challenge_selectors:
+            if await page.locator(selector).count() > 0:
+                return "CAPTCHA or two-factor verification prompt detected on LinkedIn."
+
+        body_text = ""
+        try:
+            body_text = (await page.locator("body").inner_text(timeout=1500)).lower()
+        except Exception:
+            pass
+
+        challenge_phrases = (
+            "let's do a quick security check",
+            "verify you are human",
+            "enter the code we sent",
+            "two-step verification",
+            "unusual activity",
+        )
+        for phrase in challenge_phrases:
+            if phrase in body_text:
+                return f"Security verification detected ('{phrase}')."
+        return None
+
+    async def run_auto_apply(
+        self,
+        profile: CandidateProfile,
+        config: SearchConfig,
+        emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+        wait_if_paused: Callable[[], Awaitable[bool]],
+    ) -> dict[str, int]:
+        """Run the automated search -> score -> Easy Apply loop."""
+        page = await self.ensure_browser()
+        summary = {"applied": 0, "dry_run": 0, "skipped": 0, "failed": 0}
+        processed_count = 0
+        page_offset = 0
+
+        while processed_count < config.max_applications:
+            if not await wait_if_paused():
+                raise BotPausedOrStopped()
+
+            search_url = build_search_url(config, self.base_url, start=page_offset)
+            await emit("log", {"level": "info", "message": f"Navigating to job search (offset {page_offset})"})
+            await page.goto(search_url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1500)
+
+            challenge = await self.detect_security_challenge(page)
+            if challenge:
+                raise SecurityChallengeDetected(challenge)
+
+            cards = await self._collect_job_cards(page)
+            if not cards:
+                await emit(
+                    "log",
+                    {
+                        "level": "warning",
+                        "message": "No Easy Apply job cards found on this page. Stopping search.",
+                    },
+                )
+                break
+
+            for card in cards:
+                if processed_count >= config.max_applications:
+                    break
+                if not await wait_if_paused():
+                    raise BotPausedOrStopped()
+
+                job_id = card["job_id"]
+                if self.db.has_processed_job(job_id):
+                    continue
+
+                await emit(
+                    "log",
+                    {
+                        "level": "info",
+                        "message": f"Inspecting: {card['title']} at {card['company']}",
+                    },
+                )
+
+                try:
+                    record = await self._process_single_job(
+                        page, card, profile, config, emit, wait_if_paused
+                    )
+                    self.db.record_job(record)
+                    await emit("job_update", record.model_dump())
+
+                    if record.status == JobStatus.APPLIED:
+                        summary["applied"] += 1
+                        processed_count += 1
+                    elif record.status == JobStatus.DRY_RUN:
+                        summary["dry_run"] += 1
+                        processed_count += 1
+                    elif record.status == JobStatus.SKIPPED:
+                        summary["skipped"] += 1
+                    else:
+                        summary["failed"] += 1
+                except (SecurityChallengeDetected, BotPausedOrStopped):
+                    raise
+                except Exception as exc:
+                    failed = JobApplicationRecord(
+                        linkedin_job_id=job_id,
+                        title=card["title"],
+                        company=card["company"],
+                        location=card["location"],
+                        job_url=card["job_url"],
+                        status=JobStatus.FAILED,
+                        error_message=str(exc),
+                    )
+                    self.db.record_job(failed)
+                    await emit("job_update", failed.model_dump())
+                    summary["failed"] += 1
+
+                delay = random.uniform(
+                    max(0.5, config.min_delay_seconds),
+                    max(config.min_delay_seconds, config.max_delay_seconds),
+                )
+                await emit(
+                    "log",
+                    {"level": "info", "message": f"Waiting {delay:.1f}s before next job..."},
+                )
+                await asyncio.sleep(delay)
+
+            page_offset += 25
+            if len(cards) < 25 and self.base_url != "https://www.linkedin.com":
+                # Mock server single-page fixture
+                break
+
+        return summary
+
+    async def _collect_job_cards(self, page: Page) -> list[dict[str, str]]:
+        selectors = [
+            "li.jobs-search-results__list-item",
+            "li[data-occludable-job-id]",
+            "[data-job-id]",
+        ]
+        locator = None
+        for sel in selectors:
+            if await page.locator(sel).count() > 0:
+                locator = page.locator(sel)
+                break
+        if locator is None:
+            return []
+
+        count = await locator.count()
+        cards: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for idx in range(count):
+            el = locator.nth(idx)
+            job_id = (
+                await el.get_attribute("data-occludable-job-id")
+                or await el.get_attribute("data-job-id")
+                or f"job-{idx}"
+            )
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+
+            title = await self._first_text(
+                el,
+                [
+                    ".job-card-list__title",
+                    "a.job-card-container__link",
+                    "[data-testid='job-title']",
+                    "a",
+                ],
+                default="Unknown Role",
+            )
+            company = await self._first_text(
+                el,
+                [
+                    ".job-card-container__primary-description",
+                    ".artdeco-entity-lockup__subtitle",
+                    "[data-testid='company-name']",
+                ],
+                default="Unknown Company",
+            )
+            location = await self._first_text(
+                el,
+                [
+                    ".job-card-container__metadata-item",
+                    ".artdeco-entity-lockup__caption",
+                    "[data-testid='job-location']",
+                ],
+                default="",
+            )
+            href = ""
+            link = el.locator("a").first
+            if await link.count() > 0:
+                href = await link.get_attribute("href") or ""
+            if href and href.startswith("/"):
+                href = f"{self.base_url}{href}"
+
+            cards.append(
+                {
+                    "job_id": job_id,
+                    "title": title.strip(),
+                    "company": company.strip(),
+                    "location": location.strip(),
+                    "job_url": href or f"{self.base_url}/jobs/view/{job_id}/",
+                    "selector_index": str(idx),
+                }
+            )
+        return cards
+
+    async def _process_single_job(
+        self,
+        page: Page,
+        card: dict[str, str],
+        profile: CandidateProfile,
+        config: SearchConfig,
+        emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+        wait_if_paused: Callable[[], Awaitable[bool]],
+    ) -> JobApplicationRecord:
+        # Click the card in the left pane (or navigate to job_url if needed)
+        card_locator = page.locator(
+            f"[data-occludable-job-id='{card['job_id']}'], [data-job-id='{card['job_id']}']"
+        ).first
+        if await card_locator.count() > 0:
+            await card_locator.scroll_into_view_if_needed()
+            await card_locator.click()
+            await page.wait_for_timeout(900)
+        elif card["job_url"]:
+            await page.goto(card["job_url"], wait_until="domcontentloaded")
+            await page.wait_for_timeout(900)
+
+        challenge = await self.detect_security_challenge(page)
+        if challenge:
+            raise SecurityChallengeDetected(challenge)
+
+        description = await self._first_text(
+            page,
+            [
+                ".jobs-description__content",
+                ".jobs-box__html-content",
+                "#job-details",
+                "[data-testid='job-description']",
+            ],
+            default="",
+        )
+
+        assessment = self.ai.evaluate_job_match(
+            job_title=card["title"],
+            company=card["company"],
+            location=card["location"],
+            description=description,
+            profile=profile,
+            config=config,
+        )
+
+        if not assessment.should_apply:
+            await emit(
+                "log",
+                {
+                    "level": "info",
+                    "message": f"Skipped {card['title']} ({assessment.score}/100): {assessment.reason}",
+                },
+            )
+            return JobApplicationRecord(
+                linkedin_job_id=card["job_id"],
+                title=card["title"],
+                company=card["company"],
+                location=card["location"],
+                job_url=card["job_url"],
+                match_score=assessment.score,
+                match_reason=assessment.reason,
+                status=JobStatus.SKIPPED,
+            )
+
+        easy_apply_btn = await self._find_first_visible(
+            page,
+            [
+                "button.jobs-apply-button",
+                "button[aria-label*='Easy Apply']",
+                "button:has-text('Easy Apply')",
+            ],
+        )
+        if easy_apply_btn is None:
+            return JobApplicationRecord(
+                linkedin_job_id=card["job_id"],
+                title=card["title"],
+                company=card["company"],
+                location=card["location"],
+                job_url=card["job_url"],
+                match_score=assessment.score,
+                match_reason=assessment.reason,
+                status=JobStatus.SKIPPED,
+                error_message="Easy Apply button not available (external apply or already applied).",
+            )
+
+        await easy_apply_btn.click()
+        await page.wait_for_timeout(700)
+
+        status, captured_answers, error_msg = await self._walk_easy_apply_modal(
+            page=page,
+            job_title=card["title"],
+            company=card["company"],
+            description=description,
+            profile=profile,
+            config=config,
+            emit=emit,
+            wait_if_paused=wait_if_paused,
+        )
+
+        return JobApplicationRecord(
+            linkedin_job_id=card["job_id"],
+            title=card["title"],
+            company=card["company"],
+            location=card["location"],
+            job_url=card["job_url"],
+            match_score=assessment.score,
+            match_reason=assessment.reason,
+            status=status,
+            answers_json=captured_answers,
+            error_message=error_msg,
+        )
+
+    async def _walk_easy_apply_modal(
+        self,
+        page: Page,
+        job_title: str,
+        company: str,
+        description: str,
+        profile: CandidateProfile,
+        config: SearchConfig,
+        emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+        wait_if_paused: Callable[[], Awaitable[bool]],
+    ) -> tuple[JobStatus, list[dict[str, Any]], str]:
+        modal = await self._find_first_visible(
+            page,
+            [".jobs-easy-apply-modal", "[data-test-modal-id='easy-apply-modal']", "[role='dialog']"],
+        )
+        if modal is None:
+            return JobStatus.FAILED, [], "Easy Apply modal did not open."
+
+        all_answers: list[dict[str, Any]] = []
+
+        for step_idx in range(12):
+            if not await wait_if_paused():
+                raise BotPausedOrStopped()
+
+            challenge = await self.detect_security_challenge(page)
+            if challenge:
+                raise SecurityChallengeDetected(challenge)
+
+            # Optional resume file upload if modal has a file input
+            if profile.resume_path and Path(profile.resume_path).exists():
+                file_inputs = modal.locator("input[type='file']")
+                if await file_inputs.count() > 0:
+                    try:
+                        await file_inputs.first.set_input_files(profile.resume_path)
+                    except Exception:
+                        pass
+
+            questions = await self._extract_modal_questions(modal)
+            if questions:
+                answers = self.ai.answer_screening_questions(
+                    questions=questions,
+                    job_title=job_title,
+                    company=company,
+                    job_description=description,
+                    profile=profile,
+                )
+                await self._fill_modal_answers(modal, questions, answers)
+                for q, a in zip(questions, answers):
+                    all_answers.append(
+                        {"question": q.label, "answer": a.answer, "reasoning": a.reasoning}
+                    )
+
+            submit_btn = await self._find_first_visible(
+                modal,
+                [
+                    "button[aria-label*='Submit application']",
+                    "button:has-text('Submit application')",
+                ],
+            )
+            if submit_btn is not None:
+                if config.dry_run:
+                    await self._dismiss_modal(page, modal)
+                    await emit(
+                        "log",
+                        {
+                            "level": "success",
+                            "message": f"[Dry Run] Completed Easy Apply form for {job_title} at {company} (stopped before submit).",
+                        },
+                    )
+                    return JobStatus.DRY_RUN, all_answers, ""
+
+                await submit_btn.click()
+                await page.wait_for_timeout(1200)
+                await self._dismiss_post_submit_dialog(page)
+                await emit(
+                    "log",
+                    {
+                        "level": "success",
+                        "message": f"Applied to {job_title} at {company}!",
+                    },
+                )
+                return JobStatus.APPLIED, all_answers, ""
+
+            next_btn = await self._find_first_visible(
+                modal,
+                [
+                    "button[aria-label*='Review your application']",
+                    "button:has-text('Review')",
+                    "button[aria-label*='Continue to next step']",
+                    "button:has-text('Next')",
+                ],
+            )
+            if next_btn is None:
+                await self._dismiss_modal(page, modal)
+                return JobStatus.FAILED, all_answers, f"No Next/Review/Submit button found at step {step_idx + 1}."
+
+            await next_btn.click()
+            await page.wait_for_timeout(700)
+
+            err_text = await self._first_text(
+                modal,
+                [".artdeco-inline-feedback--error", "[data-test-form-element-error]"],
+                default="",
+            )
+            if err_text:
+                await self._dismiss_modal(page, modal)
+                return JobStatus.FAILED, all_answers, f"Form validation error: {err_text}"
+
+        await self._dismiss_modal(page, modal)
+        return JobStatus.FAILED, all_answers, "Exceeded maximum Easy Apply modal steps."
+
+    async def _extract_modal_questions(self, modal: Any) -> list[ScreeningQuestion]:
+        questions: list[ScreeningQuestion] = []
+
+        # 1. Text, number, and textarea fields
+        inputs = modal.locator(
+            "input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']), textarea"
+        )
+        in_count = await inputs.count()
+        for idx in range(in_count):
+            el = inputs.nth(idx)
+            if not await el.is_visible():
+                continue
+            tag = await el.evaluate("e => e.tagName.toLowerCase()")
+            input_type = (await el.get_attribute("type") or "text").lower()
+            el_id = await el.get_attribute("id") or f"input-{idx}"
+            label = await self._resolve_field_label(modal, el, el_id)
+            current_val = (await el.input_value() or "").strip()
+            field_type = (
+                "textarea"
+                if tag == "textarea"
+                else ("number" if input_type == "number" else "text")
+            )
+            questions.append(
+                ScreeningQuestion(
+                    question_id=f"field:{el_id}:{idx}",
+                    label=label,
+                    field_type=field_type,
+                    required=await el.get_attribute("required") is not None,
+                    current_value=current_val,
+                )
+            )
+
+        # 2. Select dropdowns
+        selects = modal.locator("select")
+        sel_count = await selects.count()
+        for idx in range(sel_count):
+            el = selects.nth(idx)
+            if not await el.is_visible():
+                continue
+            el_id = await el.get_attribute("id") or f"select-{idx}"
+            label = await self._resolve_field_label(modal, el, el_id)
+            options = await el.locator("option").all_inner_texts()
+            options = [o.strip() for o in options if o.strip()]
+            questions.append(
+                ScreeningQuestion(
+                    question_id=f"select:{el_id}:{idx}",
+                    label=label,
+                    field_type="select",
+                    options=options,
+                )
+            )
+
+        # 3. Radio fieldsets
+        fieldsets = modal.locator("fieldset")
+        fs_count = await fieldsets.count()
+        for idx in range(fs_count):
+            fs = fieldsets.nth(idx)
+            if not await fs.is_visible():
+                continue
+            radios = fs.locator("input[type='radio']")
+            if await radios.count() == 0:
+                continue
+            legend = await self._first_text(fs, ["legend", "span"], default=f"Question {idx + 1}")
+            opt_labels = await fs.locator("label").all_inner_texts()
+            opt_labels = [o.strip() for o in opt_labels if o.strip()]
+            questions.append(
+                ScreeningQuestion(
+                    question_id=f"radio:{idx}",
+                    label=legend,
+                    field_type="radio",
+                    options=opt_labels,
+                )
+            )
+
+        # 4. Standalone checkboxes
+        checkboxes = modal.locator("input[type='checkbox']")
+        cb_count = await checkboxes.count()
+        for idx in range(cb_count):
+            cb = checkboxes.nth(idx)
+            if not await cb.is_visible():
+                continue
+            el_id = await cb.get_attribute("id") or f"cb-{idx}"
+            label = await self._resolve_field_label(modal, cb, el_id)
+            questions.append(
+                ScreeningQuestion(
+                    question_id=f"checkbox:{el_id}:{idx}",
+                    label=label,
+                    field_type="checkbox",
+                )
+            )
+
+        return questions
+
+    async def _fill_modal_answers(
+        self,
+        modal: Any,
+        questions: list[ScreeningQuestion],
+        answers: list[ScreeningAnswer],
+    ) -> None:
+        answer_map = {a.question_id: a.answer for a in answers}
+
+        for q in questions:
+            val = answer_map.get(q.question_id, "")
+            if not val:
+                continue
+
+            parts = q.question_id.split(":")
+            kind = parts[0]
+
+            try:
+                if kind == "field":
+                    idx = int(parts[-1])
+                    el = modal.locator(
+                        "input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']), textarea"
+                    ).nth(idx)
+                    if await el.is_visible():
+                        await el.fill(str(val))
+
+                elif kind == "select":
+                    idx = int(parts[-1])
+                    el = modal.locator("select").nth(idx)
+                    if await el.is_visible():
+                        try:
+                            await el.select_option(label=val)
+                        except Exception:
+                            # Fallback partial match
+                            for opt in q.options:
+                                if val.lower() in opt.lower():
+                                    await el.select_option(label=opt)
+                                    break
+
+                elif kind == "radio":
+                    idx = int(parts[-1])
+                    fs = modal.locator("fieldset").nth(idx)
+                    lbl = fs.locator(f"label:has-text('{val}')").first
+                    if await lbl.count() > 0:
+                        await lbl.click()
+                    else:
+                        radios = fs.locator("input[type='radio']")
+                        if await radios.count() > 0:
+                            await radios.first.check()
+
+                elif kind == "checkbox":
+                    idx = int(parts[-1])
+                    cb = modal.locator("input[type='checkbox']").nth(idx)
+                    if await cb.is_visible() and val.lower() in {"true", "yes", "1"}:
+                        if not await cb.is_checked():
+                            await cb.check()
+            except Exception:
+                continue
+
+    async def _resolve_field_label(self, modal: Any, el: Any, el_id: str) -> str:
+        if el_id and not el_id.startswith(("input-", "select-", "cb-")):
+            lbl = modal.locator(f"label[for='{el_id}']").first
+            if await lbl.count() > 0:
+                txt = (await lbl.inner_text()).strip()
+                if txt:
+                    return re.sub(r"\s+", " ", txt)
+        aria = await el.get_attribute("aria-label")
+        if aria:
+            return aria.strip()
+        placeholder = await el.get_attribute("placeholder")
+        if placeholder:
+            return placeholder.strip()
+        return el_id
+
+    async def _dismiss_modal(self, page: Page, modal: Any) -> None:
+        close_btn = await self._find_first_visible(
+            modal,
+            ["button[aria-label='Dismiss']", "button.artdeco-modal__dismiss", "button:has-text('Close')"],
+        )
+        if close_btn is not None:
+            await close_btn.click()
+            await page.wait_for_timeout(300)
+            discard = await self._find_first_visible(
+                page,
+                [
+                    "button[data-control-name='discard_application_confirm_btn']",
+                    "button:has-text('Discard')",
+                ],
+            )
+            if discard is not None:
+                await discard.click()
+                await page.wait_for_timeout(300)
+
+    async def _dismiss_post_submit_dialog(self, page: Page) -> None:
+        done_btn = await self._find_first_visible(
+            page,
+            [
+                "button[aria-label='Dismiss']",
+                "button:has-text('Done')",
+            ],
+        )
+        if done_btn is not None:
+            await done_btn.click()
+            await page.wait_for_timeout(300)
+
+    @staticmethod
+    async def _find_first_visible(root: Any, selectors: list[str]) -> Any | None:
+        for sel in selectors:
+            loc = root.locator(sel)
+            count = await loc.count()
+            for i in range(count):
+                cand = loc.nth(i)
+                try:
+                    if await cand.is_visible():
+                        return cand
+                except Exception:
+                    continue
+        return None
+
+    @staticmethod
+    async def _first_text(root: Any, selectors: list[str], default: str = "") -> str:
+        for sel in selectors:
+            loc = root.locator(sel)
+            if await loc.count() > 0:
+                try:
+                    txt = (await loc.first.inner_text(timeout=1000)).strip()
+                    if txt:
+                        return re.sub(r"\s+", " ", txt)
+                except Exception:
+                    continue
+        return default

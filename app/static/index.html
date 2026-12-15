@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a66c2" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>ApplyPilot — LinkedIn Auto-Apply Chatbot</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">in</div>
+        <div>
+          <h1 class="brand-title">ApplyPilot</h1>
+          <p class="brand-subtitle">LinkedIn Easy Apply chatbot &amp; Playwright runner</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="api-key-box">
+          <span id="ai-dot" class="status-dot offline" title="Gemini API status"></span>
+          <input id="gemini-key-input" type="password" placeholder="GEMINI_API_KEY (gemini-4-hydrogen)" aria-label="Gemini API Key" />
+          <button id="save-key-btn" class="btn btn-ghost btn-sm" type="button">Set key</button>
+        </div>
+
+        <span id="bot-state-badge" class="state-badge state-idle">Idle</span>
+
+        <button id="open-browser-btn" class="btn btn-secondary" type="button">Open LinkedIn</button>
+        <button id="start-btn" class="btn btn-primary" type="button">Start Auto-Apply</button>
+        <button id="pause-btn" class="btn btn-secondary hidden" type="button">Pause</button>
+        <button id="resume-btn" class="btn btn-emerald hidden" type="button">Resume</button>
+        <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar" aria-label="Configuration">
+        <div class="rail-tabs" role="tablist">
+          <button class="rail-tab active" data-rail="search" role="tab" aria-selected="true">Search &amp; Limits</button>
+          <button class="rail-tab" data-rail="profile" role="tab" aria-selected="false">Candidate &amp; Resume</button>
+        </div>
+
+        <section id="rail-search" class="rail-panel active">
+          <form id="config-form" class="stack">
+            <label class="field">
+              <span>Job keywords</span>
+              <input id="cfg-keywords" type="text" placeholder="e.g. Senior Python Backend Engineer" required />
+            </label>
+
+            <label class="field">
+              <span>Location</span>
+              <input id="cfg-location" type="text" placeholder="e.g. United States" required />
+            </label>
+
+            <div class="field">
+              <span>Workplace type</span>
+              <div class="chip-group" id="cfg-remote-group">
+                <label class="chip-toggle"><input type="checkbox" value="remote" /><span>Remote</span></label>
+                <label class="chip-toggle"><input type="checkbox" value="hybrid" /><span>Hybrid</span></label>
+                <label class="chip-toggle"><input type="checkbox" value="onsite" /><span>On-site</span></label>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Date posted</span>
+                <select id="cfg-date-posted">
+                  <option value="any">Any time</option>
+                  <option value="past_24h">Past 24 hours</option>
+                  <option value="past_week">Past week</option>
+                  <option value="past_month">Past month</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Max per cycle</span>
+                <input id="cfg-max-apps" type="number" min="1" max="100" />
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Daily max cap</span>
+                <input id="cfg-max-daily" type="number" min="1" max="200" />
+              </label>
+              <label class="field">
+                <span>Poll every (min)</span>
+                <input id="cfg-poll-mins" type="number" min="1" max="1440" />
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Min match score</span>
+                <input id="cfg-min-score" type="number" min="0" max="100" />
+              </label>
+              <label class="field">
+                <span>Delay range (sec)</span>
+                <div class="inline-pair">
+                  <input id="cfg-min-delay" type="number" min="1" max="60" step="0.5" aria-label="Minimum delay seconds" />
+                  <span>–</span>
+                  <input id="cfg-max-delay" type="number" min="1" max="120" step="0.5" aria-label="Maximum delay seconds" />
+                </div>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Exclude companies (comma-separated)</span>
+              <input id="cfg-excluded-companies" type="text" placeholder="e.g. Acme Staffing, CyberCoders" />
+            </label>
+
+            <label class="field">
+              <span>Exclude title keywords (comma-separated)</span>
+              <input id="cfg-excluded-titles" type="text" placeholder="e.g. Intern, Principal, PHP" />
+            </label>
+
+            <label class="switch-card">
+              <div>
+                <strong>24/7 continuous mode</strong>
+                <p>Re-scans LinkedIn on schedule, enforces daily cap, and auto-recovers from browser errors.</p>
+              </div>
+              <input id="cfg-247" type="checkbox" />
+            </label>
+
+            <label class="switch-card">
+              <div>
+                <strong>Dry-run mode</strong>
+                <p>Fills Easy Apply forms completely but stops right before clicking Submit.</p>
+              </div>
+              <input id="cfg-dry-run" type="checkbox" />
+            </label>
+
+            <button class="btn btn-primary full-width" type="submit">Save search settings</button>
+          </form>
+        </section>
+
+        <section id="rail-profile" class="rail-panel">
+          <div class="stack">
+            <div class="upload-box">
+              <div>
+                <strong>Resume (PDF, TXT, MD)</strong>
+                <p id="resume-status" class="muted">No resume uploaded yet.</p>
+              </div>
+              <label class="btn btn-secondary btn-sm upload-trigger">
+                Upload resume
+                <input id="resume-file-input" type="file" accept=".pdf,.txt,.md" hidden />
+              </label>
+            </div>
+
+            <form id="profile-form" class="stack">
+              <label class="field">
+                <span>Full name</span>
+                <input id="prof-name" type="text" placeholder="Jane Doe" />
+              </label>
+              <div class="field-row">
+                <label class="field">
+                  <span>Email</span>
+                  <input id="prof-email" type="email" placeholder="jane@example.com" />
+                </label>
+                <label class="field">
+                  <span>Phone</span>
+                  <input id="prof-phone" type="text" placeholder="+1 555 010 9988" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>City / Location</span>
+                  <input id="prof-location" type="text" placeholder="Austin, TX" />
+                </label>
+                <label class="field">
+                  <span>Years experience</span>
+                  <input id="prof-years" type="number" min="0" max="50" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Salary expectation</span>
+                  <input id="prof-salary" type="text" placeholder="140000" />
+                </label>
+                <label class="field">
+                  <span>Notice period (days)</span>
+                  <input id="prof-notice" type="number" min="0" max="180" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Skills (comma-separated)</span>
+                <input id="prof-skills" type="text" placeholder="Python, FastAPI, PostgreSQL, Docker" />
+              </label>
+              <div class="field-row">
+                <label class="checkbox-inline">
+                  <input id="prof-authorized" type="checkbox" />
+                  <span>Work authorized</span>
+                </label>
+                <label class="checkbox-inline">
+                  <input id="prof-sponsorship" type="checkbox" />
+                  <span>Needs sponsorship</span>
+                </label>
+              </div>
+              <label class="field">
+                <span>Custom Q&amp;A notes for AI</span>
+                <textarea id="prof-notes" rows="3" placeholder="Any extra context for open-ended screening questions..."></textarea>
+              </label>
+              <button class="btn btn-primary full-width" type="submit">Save candidate profile</button>
+            </form>
+          </div>
+        </section>
+      </aside>
+
+      <section class="main-stage">
+        <div id="challenge-banner" class="challenge-banner hidden" role="alert">
+          <div>
+            <strong>Manual verification required</strong>
+            <p id="challenge-text">Complete LinkedIn sign-in or CAPTCHA in the Chromium window, then resume.</p>
+          </div>
+          <button id="banner-resume-btn" class="btn btn-emerald" type="button">I completed verification — Resume</button>
+        </div>
+
+        <div class="stage-header">
+          <div class="view-tabs" role="tablist">
+            <button class="view-tab active" data-view="chat" role="tab">Chatbot</button>
+            <button class="view-tab" data-view="jobs" role="tab">Applications</button>
+            <button class="view-tab" data-view="logs" role="tab">Live Logs</button>
+          </div>
+
+          <div class="stats-bar">
+            <span class="stat-pill">Today <strong id="stat-today">0/25</strong></span>
+            <span class="stat-pill stat-applied">Applied <strong id="stat-applied">0</strong></span>
+            <span class="stat-pill stat-dry">Dry Run <strong id="stat-dry">0</strong></span>
+            <span class="stat-pill stat-skipped">Skipped <strong id="stat-skipped">0</strong></span>
+            <span class="stat-pill stat-failed">Failed <strong id="stat-failed">0</strong></span>
+          </div>
+        </div>
+
+        <div id="view-chat" class="stage-view active">
+          <div id="chat-messages" class="chat-messages">
+            <div class="empty-chat">
+              <h2>Ready to configure and run LinkedIn Easy Apply</h2>
+              <p>Upload your resume on the left, open the LinkedIn Chromium window to sign in, or ask the chatbot to adjust your filters and start applying.</p>
+              <div class="starter-prompts">
+                <button class="prompt-chip" type="button">Open the LinkedIn browser so I can sign in</button>
+                <button class="prompt-chip" type="button">Search remote Python Engineer jobs in the US, max 10, dry run on</button>
+                <button class="prompt-chip" type="button">Turn off dry-run mode and start auto-applying</button>
+                <button class="prompt-chip" type="button">Show my current status and recent applications</button>
+              </div>
+            </div>
+          </div>
+
+          <form id="chat-form" class="chat-composer">
+            <textarea id="chat-input" rows="2" placeholder="Tell ApplyPilot what jobs to target, update profile details, or control the bot..." required></textarea>
+            <div class="composer-actions">
+              <button id="clear-chat-btn" class="btn btn-ghost btn-sm" type="button">Clear chat</button>
+              <button id="send-chat-btn" class="btn btn-primary" type="submit">Send</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="view-jobs" class="stage-view">
+          <div class="jobs-toolbar">
+            <span class="muted">Processed jobs are tracked in SQLite so the bot never applies twice to the same listing.</span>
+            <button id="clear-dry-btn" class="btn btn-ghost btn-sm" type="button">Clear dry-run records</button>
+          </div>
+          <div id="jobs-list" class="jobs-list"></div>
+        </div>
+
+        <div id="view-logs" class="stage-view">
+          <div id="logs-feed" class="logs-feed"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
