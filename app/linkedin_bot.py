@@ -122,6 +122,138 @@ class LinkedInEasyApplyBot:
         await self._safe_goto(page, f"{self.base_url}/login")
         return page.url
 
+    async def sync_profile_from_linkedin(
+        self, existing: CandidateProfile
+    ) -> CandidateProfile:
+        """Read the signed-in user's LinkedIn profile (/in/me/) into CandidateProfile."""
+        page = await self.ensure_browser()
+        await self._safe_goto(page, f"{self.base_url}/in/me/")
+        await page.wait_for_timeout(2000)
+
+        challenge = await self.detect_security_challenge(page)
+        if challenge:
+            raise SecurityChallengeDetected(challenge)
+
+        # Wait briefly for profile main heading
+        try:
+            await page.wait_for_selector("main h1, h1", timeout=8000)
+        except Exception:
+            pass
+
+        profile_url = page.url.split("?")[0].rstrip("/") + "/"
+        name = await self._first_text(page, ["main h1", "h1"], default="")
+        headline = await self._first_text(
+            page,
+            [
+                "div.text-body-medium.break-words",
+                "[data-testid='profile-headline']",
+                "main .text-body-medium",
+            ],
+            default="",
+        )
+        location_txt = await self._first_text(
+            page,
+            [
+                "span.text-body-small.inline.t-black--light.break-words",
+                "[data-testid='profile-location']",
+            ],
+            default="",
+        )
+
+        about_text = await self._extract_section_text(page, "about")
+        exp_text = await self._extract_section_text(page, "experience")
+        edu_text = await self._extract_section_text(page, "education")
+        skills_text = await self._extract_section_text(page, "skills")
+
+        # Try detailed skills page on LinkedIn for full skill list
+        skill_items: list[str] = []
+        if "/in/" in profile_url:
+            try:
+                await self._safe_goto(page, f"{profile_url}details/skills/")
+                await page.wait_for_timeout(1200)
+                if not await self.detect_security_challenge(page):
+                    raw_skills = await page.locator(
+                        "main li span[aria-hidden='true'], [data-testid='skill-item']"
+                    ).all_inner_texts()
+                    cleaned = []
+                    seen_sk: set[str] = set()
+                    for s in raw_skills:
+                        val = re.sub(r"\s+", " ", s).strip()
+                        if (
+                            val
+                            and len(val) <= 60
+                            and "endorsement" not in val.lower()
+                            and "skill" != val.lower()
+                            and val.lower() not in seen_sk
+                        ):
+                            seen_sk.add(val.lower())
+                            cleaned.append(val)
+                    skill_items = cleaned[:35]
+            except Exception:
+                pass
+
+        sections = [
+            name or existing.full_name,
+            f"LinkedIn: {profile_url}",
+            f"Headline: {headline}" if headline else "",
+            f"Location: {location_txt}" if location_txt else "",
+            f"\nSUMMARY / ABOUT\n{about_text}" if about_text else "",
+            f"\nEXPERIENCE\n{exp_text}" if exp_text else "",
+            f"\nEDUCATION\n{edu_text}" if edu_text else "",
+            (
+                f"\nSKILLS\n{', '.join(skill_items)}"
+                if skill_items
+                else (f"\nSKILLS\n{skills_text}" if skills_text else "")
+            ),
+        ]
+        compiled_resume = "\n".join(s for s in sections if s).strip()
+        if not compiled_resume:
+            raise RuntimeError(
+                "Could not extract LinkedIn profile sections. Make sure you are signed in to LinkedIn in Chromium."
+            )
+
+        updated = existing.model_copy(deep=True)
+        if name:
+            updated.full_name = name
+        if "/in/" in profile_url:
+            updated.linkedin_url = profile_url
+        if location_txt and not updated.location:
+            updated.location = location_txt
+        if headline and not updated.summary:
+            updated.summary = headline
+        if skill_items:
+            updated.skills = skill_items
+
+        parsed = self.ai.parse_resume_to_profile(compiled_resume, updated)
+        # Preserve explicit user-entered fields if AI overwritten or emptied them
+        if existing.email:
+            parsed.email = existing.email
+        if existing.phone:
+            parsed.phone = existing.phone
+        if existing.location:
+            parsed.location = existing.location
+        if skill_items and not parsed.skills:
+            parsed.skills = skill_items
+        return parsed
+
+    @staticmethod
+    async def _extract_section_text(page: Page, anchor_id: str) -> str:
+        selectors = [
+            f"section:has(#{anchor_id})",
+            f"[data-testid='profile-section-{anchor_id}']",
+            f"#{anchor_id}",
+        ]
+        for sel in selectors:
+            loc = page.locator(sel).first
+            if await loc.count() > 0:
+                try:
+                    txt = (await loc.inner_text(timeout=1500)).strip()
+                    if txt:
+                        return txt
+                except Exception:
+                    continue
+        return ""
+
     async def _safe_goto(self, page: Page, url: str) -> None:
         """Navigate cleanly even when LinkedIn triggers an immediate client-side redirect."""
         for attempt in range(2):
@@ -493,7 +625,7 @@ class LinkedInEasyApplyBot:
         easy_apply_btn = await self._find_first_visible(
             page,
             [
-                "button.jobs-apply-button",
+                "button.jobs-apply-button:has-text('Easy Apply')",
                 "button[aria-label*='Easy Apply']",
                 "button:has-text('Easy Apply')",
             ],
@@ -512,8 +644,15 @@ class LinkedInEasyApplyBot:
                 error_message="Easy Apply button not available (external apply or already applied).",
             )
 
+        await easy_apply_btn.scroll_into_view_if_needed()
         await easy_apply_btn.click()
-        await page.wait_for_timeout(700)
+        try:
+            await page.wait_for_selector(
+                ".jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal'], div.artdeco-modal[role='dialog'], [role='dialog']",
+                timeout=4000,
+            )
+        except Exception:
+            await page.wait_for_timeout(700)
 
         status, captured_answers, error_msg = await self._walk_easy_apply_modal(
             page=page,

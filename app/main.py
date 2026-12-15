@@ -124,6 +124,7 @@ def create_app(
         resume_bot=orchestrator.resume,
         stop_bot=orchestrator.stop,
         open_browser=orchestrator.open_browser,
+        sync_linkedin_profile=orchestrator.sync_linkedin_profile,
         list_recent_jobs=lambda limit: [j.model_dump() for j in db.list_jobs(limit)],
     )
 
@@ -273,6 +274,15 @@ def create_app(
         saved = db.save_profile(profile)
         await orchestrator.broadcast("state", orchestrator.get_status())
         return saved
+
+    @app.post("/api/profile/sync-linkedin")
+    async def sync_linkedin_profile(
+        _admin: UserAccount = Depends(require_super_admin),
+    ) -> CandidateProfile:
+        try:
+            return await orchestrator.sync_linkedin_profile()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/resume")
     async def upload_resume(

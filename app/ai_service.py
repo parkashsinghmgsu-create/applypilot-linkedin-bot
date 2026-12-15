@@ -47,6 +47,7 @@ class BotToolCallbacks:
     resume_bot: Callable[[], Awaitable[dict[str, Any]]]
     stop_bot: Callable[[], Awaitable[dict[str, Any]]]
     open_browser: Callable[[], Awaitable[dict[str, Any]]]
+    sync_linkedin_profile: Callable[[], Awaitable[CandidateProfile]]
     list_recent_jobs: Callable[[int], list[dict[str, Any]]]
 
 
@@ -124,6 +125,12 @@ CHAT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "name": "open_linkedin_browser",
         "description": "Launch the persistent Chromium browser window to LinkedIn so the user can sign in or inspect the session.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "sync_linkedin_profile",
+        "description": "Import the signed-in user's full LinkedIn profile (experiences, skills, summary, location) into CandidateProfile and resume text.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
@@ -508,7 +515,7 @@ class AIService:
             return reply, tool_events
         except Exception as exc:
             fallback_reply, fallback_events = await self._fallback_chat(
-                user_message, callbacks
+                user_message, callbacks, api_error=str(exc)
             )
             return (
                 f"{fallback_reply}\n\n_(Gemini API note: {exc})_",
@@ -528,6 +535,9 @@ class AIService:
             return prof.model_dump(exclude={"resume_text"})
         if name == "open_linkedin_browser":
             return await callbacks.open_browser()
+        if name == "sync_linkedin_profile":
+            prof = await callbacks.sync_linkedin_profile()
+            return prof.model_dump(exclude={"resume_text"})
         if name == "start_auto_apply":
             return await callbacks.start_bot()
         if name == "pause_auto_apply":
@@ -542,10 +552,22 @@ class AIService:
         return {"error": f"Unknown tool: {name}"}
 
     async def _fallback_chat(
-        self, user_message: str, callbacks: BotToolCallbacks
+        self,
+        user_message: str,
+        callbacks: BotToolCallbacks,
+        api_error: str = "",
     ) -> tuple[str, list[dict[str, Any]]]:
         text = user_message.strip().lower()
         events: list[dict[str, Any]] = []
+
+        if any(k in text for k in ("sync", "import linkedin", "linkedin profile", "experiences")):
+            prof = await callbacks.sync_linkedin_profile()
+            events.append({"tool": "sync_linkedin_profile", "arguments": {}, "result": {"full_name": prof.full_name, "skills": len(prof.skills)}})
+            return (
+                f"Synced your LinkedIn profile for {prof.full_name or 'your account'} "
+                f"with {len(prof.skills)} skills and {len(prof.resume_text)} resume characters.",
+                events,
+            )
 
         if any(k in text for k in ("open browser", "launch browser", "login", "sign in")):
             res = await callbacks.open_browser()
@@ -586,10 +608,17 @@ class AIService:
                 events,
             )
 
+        if api_error:
+            return (
+                "Gemini API is temporarily unavailable for free-form chat, so I ran in local command mode. "
+                "You can still use commands like `sync linkedin`, `open browser`, `start`, `pause`, `resume`, `stop`, or `status`.",
+                events,
+            )
+
         return (
             "I'm running in local fallback mode because `GEMINI_API_KEY` is not configured yet. "
             "You can add your Gemini API key in the top bar (or `.env`), upload your resume on the left, "
-            "open the LinkedIn browser to sign in, or say commands like `open browser`, `start`, `pause`, `resume`, `stop`, or `status`.",
+            "open the LinkedIn browser to sign in, or say commands like `sync linkedin`, `open browser`, `start`, `pause`, `resume`, `stop`, or `status`.",
             events,
         )
 

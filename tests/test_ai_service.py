@@ -117,6 +117,9 @@ async def test_gemini_tool_calling_loop() -> None:
     async def noop():
         return {"ok": True}
 
+    async def noop_profile():
+        return CandidateProfile()
+
     callbacks = BotToolCallbacks(
         get_status=lambda: {"bot_state": "idle", "config": cfg_state.model_dump()},
         update_search_config=update_cfg,
@@ -126,6 +129,7 @@ async def test_gemini_tool_calling_loop() -> None:
         resume_bot=noop,
         stop_bot=noop,
         open_browser=noop,
+        sync_linkedin_profile=noop_profile,
         list_recent_jobs=lambda _n: [],
     )
 

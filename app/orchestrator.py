@@ -13,7 +13,7 @@ from app.linkedin_bot import (
     LinkedInEasyApplyBot,
     SecurityChallengeDetected,
 )
-from app.models import BotState, ChatMessage
+from app.models import BotState, CandidateProfile, ChatMessage
 
 
 class BotOrchestrator:
@@ -84,6 +84,23 @@ class BotOrchestrator:
         )
         await self.broadcast("state", self.get_status())
         return {"ok": True, "url": url, "message": "Chromium browser opened to LinkedIn."}
+
+    async def sync_linkedin_profile(self) -> CandidateProfile:
+        existing = self.db.get_profile()
+        synced = await self.bot.sync_profile_from_linkedin(existing)
+        saved = self.db.save_profile(synced)
+        await self.broadcast("state", self.get_status())
+        await self.broadcast(
+            "log",
+            {
+                "level": "success",
+                "message": (
+                    f"Synced LinkedIn profile for {saved.full_name or 'user'} "
+                    f"({len(saved.skills)} skills, {len(saved.resume_text)} resume chars)."
+                ),
+            },
+        )
+        return saved
 
     async def start(self) -> dict[str, Any]:
         if self._task and not self._task.done():

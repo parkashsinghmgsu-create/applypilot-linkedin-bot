@@ -406,6 +406,22 @@ function wireFormsAndButtons() {
     await api("/api/bot/stop", { method: "POST" });
   });
 
+  $("#sync-linkedin-btn").addEventListener("click", async () => {
+    const btn = $("#sync-linkedin-btn");
+    btn.disabled = true;
+    btn.textContent = "Syncing...";
+    try {
+      const updated = await api("/api/profile/sync-linkedin", { method: "POST" });
+      fillProfileForm(updated, Boolean(updated.resume_text));
+      appendLog("success", `Synced LinkedIn profile (${(updated.skills || []).length} skills).`);
+    } catch (err) {
+      appendLog("error", `LinkedIn sync failed: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Sync LinkedIn";
+    }
+  });
+
   $("#config-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const remoteTypes = $$("#cfg-remote-group input:checked").map((cb) => cb.value);

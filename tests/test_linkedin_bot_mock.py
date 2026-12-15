@@ -97,11 +97,45 @@ MOCK_CHECKPOINT_HTML = """<!DOCTYPE html>
 </html>
 """
 
+MOCK_PROFILE_HTML = """<!DOCTYPE html>
+<html>
+<body>
+  <main>
+    <h1>Ravi Ojha</h1>
+    <div class="text-body-medium break-words">Digital Marketing Manager | Performance Marketing &amp; SEO</div>
+    <span class="text-body-small inline t-black--light break-words">Jaipur, India</span>
+    <section><div id="about"></div>10 years scaling paid acquisition, SEO, and demand generation.</section>
+    <section><div id="experience"></div>Digital Marketing Manager at GrowthLab (2019-Present). Performance Lead at AdScale (2015-2019).</section>
+    <section><div id="skills"></div>SEO, Google Ads, Meta Ads, Performance Marketing, Analytics</section>
+  </main>
+</body>
+</html>
+"""
+
+MOCK_SKILLS_HTML = """<!DOCTYPE html>
+<html>
+<body>
+  <main>
+    <ul>
+      <li><span aria-hidden="true">SEO</span></li>
+      <li><span aria-hidden="true">Google Ads</span></li>
+      <li><span aria-hidden="true">Meta Ads</span></li>
+      <li><span aria-hidden="true">Performance Marketing</span></li>
+    </ul>
+  </main>
+</body>
+</html>
+"""
+
 
 class _MockHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path.startswith("/checkpoint"):
             body = MOCK_CHECKPOINT_HTML.encode("utf-8")
+        elif self.path.startswith("/in/me/details/skills"):
+            body = MOCK_SKILLS_HTML.encode("utf-8")
+        elif self.path.startswith("/in/me"):
+            body = MOCK_PROFILE_HTML.encode("utf-8")
         else:
             body = MOCK_JOBS_HTML.encode("utf-8")
         self.send_response(200)
@@ -183,7 +217,16 @@ async def test_easy_apply_dry_run_live_and_captcha_pause(
         assert live_summary["applied"] == 1
         assert db.list_jobs()[0].status == JobStatus.APPLIED
 
-        # 3. Security checkpoint triggers SecurityChallengeDetected pause
+        # 3. Sync LinkedIn profile populates experience, skills, and resume_text
+        synced = await bot.sync_profile_from_linkedin(
+            CandidateProfile(email="ravirko@gmail.com", phone="+919828681954")
+        )
+        assert synced.full_name == "Ravi Ojha"
+        assert synced.email == "ravirko@gmail.com"
+        assert "Google Ads" in synced.skills
+        assert "Digital Marketing Manager at GrowthLab" in synced.resume_text
+
+        # 4. Security checkpoint triggers SecurityChallengeDetected pause
         page = await bot.ensure_browser()
         await page.goto(f"{mock_linkedin_server}/checkpoint", wait_until="domcontentloaded")
         reason = await bot.detect_security_challenge(page)
